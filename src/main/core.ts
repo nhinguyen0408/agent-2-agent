@@ -91,7 +91,7 @@ import { allowPreview } from "./preview";
 import { discussExcerpt, discussKind, isDiscussKind } from "../shared/discuss";
 import { fileRef, type FileRef } from "../shared/preview";
 import { bearer, listen, readBody, readJson, remoteIp, sendJson } from "./httpUtil";
-import { Store, sanitizeSettings } from "./store";
+import { Store, applyLaunchAtLogin, sanitizeSettings } from "./store";
 
 type BriefRun = {
   sessionId: string;
@@ -204,6 +204,7 @@ export class AppCore {
   }
 
   async start(): Promise<void> {
+    applyLaunchAtLogin(this.store.settings.launchAtLogin);
     await this.openPort(basePort(this.profile));
     this.discovery = new Discovery(this.store.peerId);
     this.discovery.onLog = (line) => this.log(line);
@@ -382,6 +383,7 @@ export class AppCore {
     if (prev.claudeCommand !== next.claudeCommand || prev.cursorCommand !== next.cursorCommand || prev.codexCommand !== next.codexCommand || prev.geminiCommand !== next.geminiCommand) {
       this.noteClis(detectLocalClis(next), false);
     }
+    if (prev.launchAtLogin !== next.launchAtLogin) applyLaunchAtLogin(next.launchAtLogin);
     this.scheduleSave();
     this.log(`Đã lưu cài đặt (${next.provider}).`);
     for (const room of this.store.groups) {

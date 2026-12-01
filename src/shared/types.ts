@@ -104,6 +104,8 @@ export type Settings = {
   confineWorkDir: boolean;
   access: string[];
   autoAccept: boolean;
+  /** Khởi động app khi đăng nhập hệ điều hành. */
+  launchAtLogin: boolean;
 };
 
 export type LinkStatus =

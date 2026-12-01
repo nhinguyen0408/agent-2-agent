@@ -53,6 +53,7 @@ export function defaultSettings(profile: string): Settings {
     confineWorkDir: true,
     access: defaultAccess(),
     autoAccept: true,
+    launchAtLogin: false,
   };
 }
 
@@ -141,7 +142,18 @@ export function sanitizeSettings(input: Partial<Settings> & { cursorCwd?: string
     access: cleanAccess(input.access),
     // Mặc định bật: máy LAN tự nối khi phát hiện nhau. Chỉ tắt khi config ghi rõ false.
     autoAccept: input.autoAccept !== false,
+    launchAtLogin: input.launchAtLogin === true,
   };
+}
+
+/** Đồng bộ tick "khởi động cùng HĐH" với đăng nhập Windows/macOS. Chỉ áp dụng khi đã đóng gói. */
+export function applyLaunchAtLogin(enabled: boolean): void {
+  if (!app.isPackaged) return;
+  try {
+    app.setLoginItemSettings({ openAtLogin: enabled });
+  } catch {
+    /* Preference vẫn lưu trong config dù OS từ chối. */
+  }
 }
 
 function sanitizeTopicQueues(input: unknown): Record<string, TopicQueue> {

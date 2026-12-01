@@ -171,6 +171,7 @@ function boot(host: HTMLElement): void {
           <label>Lệnh Codex<input id="set-codex-command" spellcheck="false" /></label>
           <label>Lệnh Gemini<input id="set-gemini-command" spellcheck="false" /></label>
           <label class="check"><input id="set-auto" type="checkbox" /> Tự động kết nối máy trong LAN</label>
+          <label class="check"><input id="set-launch" type="checkbox" /> Khởi động cùng hệ điều hành</label>
           <button id="open-skills" type="button" class="access-open">Thư mục skill</button>
           <button id="open-access" type="button" class="access-open">Khả năng truy cập của agent khác</button>
           <div id="tools" class="tools"></div>
@@ -824,6 +825,12 @@ function boot(host: HTMLElement): void {
     void guard(async () => {
       await window.lan.saveSettings(readSettings());
       flash(must<HTMLInputElement>("#set-confine").checked ? "Đã bật giới hạn thư mục làm việc" : "Đã tắt giới hạn thư mục làm việc");
+    });
+  });
+  must<HTMLInputElement>("#set-launch").addEventListener("change", () => {
+    void guard(async () => {
+      await window.lan.saveSettings(readSettings());
+      flash(must<HTMLInputElement>("#set-launch").checked ? "Đã bật khởi động cùng hệ điều hành" : "Đã tắt khởi động cùng hệ điều hành");
     });
   });
   must<HTMLButtonElement>("#save-dirs").addEventListener("click", () => {
@@ -2342,6 +2349,7 @@ function boot(host: HTMLElement): void {
     paintSkillFields(settings);
     must<HTMLInputElement>("#set-confine").checked = settings.confineWorkDir;
     must<HTMLInputElement>("#set-auto").checked = settings.autoAccept;
+    must<HTMLInputElement>("#set-launch").checked = settings.launchAtLogin;
     paintAccess(settings.access);
     settingsReady = true;
     void refreshFiles();
@@ -2367,6 +2375,7 @@ function boot(host: HTMLElement): void {
         .map((input) => input.dataset.access || "")
         .filter(Boolean),
       autoAccept: must<HTMLInputElement>("#set-auto").checked,
+      launchAtLogin: must<HTMLInputElement>("#set-launch").checked,
     };
   }
 
