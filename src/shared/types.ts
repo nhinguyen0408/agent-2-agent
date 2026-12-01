@@ -58,6 +58,7 @@ export const IPC = {
   setNickname: "lan:set-nickname",
   deleteSession: "lan:delete-session",
   summarizeSession: "lan:summarize-session",
+  summarizeSelection: "lan:summarize-selection",
   endAgentSession: "lan:end-agent-session",
   codingLive: "lan:coding-live",
   codingView: "lan:coding-view",
@@ -155,6 +156,22 @@ export type ChatSession = {
   contextAfter?: string;
 };
 
+export type ChatReplyRef = {
+  id: string;
+  fromName: string;
+  text: string;
+  kind: "human" | "agent" | "system";
+};
+
+export type ChatDigest = {
+  mode: "detail" | "brief";
+  title: string;
+  byName: string;
+  byPeerId: string;
+  sourceCount: number;
+  request?: string;
+};
+
 export type ChatLine = {
   id: string;
   fromPeerId: string;
@@ -168,6 +185,8 @@ export type ChatLine = {
   attachment?: DiscussFile;
   mentions?: MentionRef[];
   aside?: boolean;
+  digest?: ChatDigest;
+  replyTo?: ChatReplyRef;
 };
 
 export type AppState = {
@@ -212,6 +231,7 @@ export type WireChat = {
   turn?: TurnTicket | null;
   cue?: boolean;
   queue?: "topic" | "ping";
+  replyTo?: ChatReplyRef;
 };
 
 export type WireGroup = {
@@ -283,7 +303,7 @@ export type LanApi = {
   disconnect: (peerId: string) => Promise<void>;
   accept: (peerId: string) => Promise<void>;
   reject: (peerId: string) => Promise<void>;
-  send: (peerId: string, text: string, attachmentPath?: string) => Promise<void>;
+  send: (peerId: string, text: string, attachmentPath?: string, replyToId?: string) => Promise<void>;
   pickDiscuss: () => Promise<string | null>;
   dialogue: (peerId: string, topic: string, replies: number) => Promise<void>;
   saveBrief: (peerId: string, patch: { topic: string; goal: string; turnLimit: number; coding?: boolean }) => Promise<AppState>;
@@ -303,6 +323,13 @@ export type LanApi = {
   setNickname: (peerId: string, nickname: string) => Promise<AppState>;
   deleteSession: (peerId: string, sessionId: string) => Promise<AppState>;
   summarizeSession: (peerId: string, sessionId: string) => Promise<void>;
+  summarizeSelection: (
+    peerId: string,
+    sessionId: string,
+    lineIds: string[],
+    mode: "detail" | "brief",
+    request?: string,
+  ) => Promise<void>;
   endAgentSession: (peerId: string) => Promise<AppState>;
   stop: (peerId: string) => Promise<void>;
   pickCwd: () => Promise<string | null>;

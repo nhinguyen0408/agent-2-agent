@@ -328,8 +328,8 @@ if (!gotLock) {
       expose(IPC.disconnect, (_event, peerId: string) => core?.disconnect(peerId));
       expose(IPC.accept, (_event, peerId: string) => core?.accept(peerId));
       expose(IPC.reject, (_event, peerId: string) => core?.reject(peerId));
-      expose(IPC.send, (_event, peerId: string, text: string, attachmentPath?: string) =>
-        core?.sendHuman(peerId, text, attachmentPath),
+      expose(IPC.send, (_event, peerId: string, text: string, attachmentPath?: string, replyToId?: string) =>
+        core?.sendHuman(peerId, text, attachmentPath, replyToId ? String(replyToId) : undefined),
       );
       expose(IPC.pickDiscuss, async () => {
         const picked = await choosePath({
@@ -418,6 +418,12 @@ if (!gotLock) {
       expose(IPC.summarizeSession, (_event, peerId: string, sessionId: string) => {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.summarizeSession(String(peerId), String(sessionId));
+      });
+      expose(IPC.summarizeSelection, (_event, peerId: string, sessionId: string, lineIds: string[], mode: string, request?: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        const kind = mode === "detail" ? "detail" : "brief";
+        const ids = Array.isArray(lineIds) ? lineIds.map((id) => String(id ?? "")) : [];
+        return core.summarizeSelection(String(peerId), String(sessionId), ids, kind, request ? String(request) : undefined);
       });
       expose(IPC.endAgentSession, (_event, peerId: string) => {
         if (!core) throw new Error("App chưa sẵn sàng");
