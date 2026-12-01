@@ -956,8 +956,15 @@ function boot(host: HTMLElement): void {
       : `Kết thúc phiên ${name}? Hội thoại vẫn nằm trên màn hình. Câu tiếp theo mở phiên mới, không kèm nội dung phía trên.`;
     if (!window.confirm(message)) return;
     const peerId = active;
+    const sessionId = state.openSession[peerId] || "";
+    if (sessionId) composerReleased.set(sessionId, Date.now());
     must<HTMLElement>("#session-tools-pop").hidden = true;
-    void guard(() => window.lan.endAgentSession(peerId));
+    void guard(async () => {
+      await window.lan.endAgentSession(peerId);
+      draft.disabled = false;
+      draft.placeholder = "Nhắn tiếp phiên mới…";
+      draft.focus();
+    });
   });
 
   window.lan.onState((next) => paint(next));
@@ -1112,23 +1119,32 @@ function boot(host: HTMLElement): void {
 
   let composerTimer = 0;
   const remoteReplyAt = new Map<string, number>();
+  const composerReleased = new Map<string, number>();
 
   function composerWait(lines: ChatLine[], peerIds: string[], sessionId: string, activity: Record<string, PeerActivity>): { locked: boolean; stop: boolean } {
-    const pending = lines.find((line) => line.kind === "agent" && line.pending);
-    const remoteIds = peerIds.filter((id) => {
-      const item = activity[id];
-      return Boolean(item?.replying && (!item.replyingSessionId || item.replyingSessionId === sessionId));
-    });
+    const pending = lines.find((line) => line.kind === "agent" && line.pending && !line.aside);
+    let released = composerReleased.get(sessionId) ?? 0;
+    if (pending && pending.createdAt > released) {
+      composerReleased.delete(sessionId);
+      released = 0;
+    }
+    const remoteIds = released
+      ? []
+      : peerIds.filter((id) => {
+          const item = activity[id];
+          return Boolean(item?.replying && (!item.replyingSessionId || item.replyingSessionId === sessionId));
+        });
     const remoteKey = `${sessionId}|${[...remoteIds].sort().join(",")}`;
     if (!remoteIds.length) {
       for (const key of remoteReplyAt.keys()) {
         if (key.startsWith(`${sessionId}|`)) remoteReplyAt.delete(key);
       }
     } else if (!remoteReplyAt.has(remoteKey)) remoteReplyAt.set(remoteKey, Date.now());
-    const stamps = [pending?.createdAt ?? 0, remoteIds.length ? remoteReplyAt.get(remoteKey) ?? 0 : 0].filter((value) => value > 0);
+    const freshPending = Boolean(pending && pending.createdAt > released);
+    const stamps = [freshPending ? pending?.createdAt ?? 0 : 0, remoteIds.length ? remoteReplyAt.get(remoteKey) ?? 0 : 0].filter((value) => value > 0);
     const since = stamps.length ? Math.min(...stamps) : 0;
     const age = since ? Date.now() - since : 0;
-    const waiting = Boolean(pending || remoteIds.length);
+    const waiting = freshPending || remoteIds.length > 0;
     const locked = waiting && age < REPLY_WAIT_MS;
     window.clearTimeout(composerTimer);
     if (locked && since) {
@@ -1256,17 +1272,19 @@ function boot(host: HTMLElement): void {
   function placeSessionTools(): void {
     const pop = must<HTMLElement>("#session-tools-pop");
     if (pop.hidden) return;
+    const composer = must<HTMLElement>("#composer");
     const button = must<HTMLButtonElement>("#summarize");
-    const rect = button.getBoundingClientRect();
+    const box = composer.getBoundingClientRect();
+    const anchor = button.getBoundingClientRect();
     const width = Math.min(340, window.innerWidth - 16);
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    const available = Math.max(140, rect.top - 16);
+    const left = Math.max(8, Math.min(anchor.left, window.innerWidth - width - 8));
+    const available = Math.max(140, box.top - 16);
     const limit = Math.min(320, available);
     pop.style.width = `${width}px`;
     pop.style.maxHeight = `${limit}px`;
     pop.style.left = `${left}px`;
     const used = Math.min(pop.scrollHeight, limit);
-    pop.style.top = `${Math.max(8, rect.top - 8 - used)}px`;
+    pop.style.top = `${Math.max(8, box.top - 8 - used)}px`;
   }
 
   function paintSessionTools(next: AppState, sessionId: string): void {
@@ -2109,6 +2127,7 @@ function boot(host: HTMLElement): void {
     closeHistoryMenus();
     if (target instanceof Element && (target.closest("#session-tools-pop") || target.closest("#summarize"))) return;
     must<HTMLElement>("#session-tools-pop").hidden = true;
+    if (target instanceof Element && target.closest("#draft")) draft.focus();
   });
   window.addEventListener("resize", () => placeSessionTools());
   must<HTMLElement>("#history-list").addEventListener("scroll", () => closeHistoryMenus());
