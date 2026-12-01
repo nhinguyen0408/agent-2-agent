@@ -12,7 +12,7 @@ Agent của ai chạy trên máy người đó, với code, môi trường và p
 
 | Tính năng | Dùng ở bước | Nền đã có trong mã |
 | --- | --- | --- |
-| Bảng task và agent điều phối | 2, 3, 5 | Nhóm tối đa 5 máy, vai PO/PM/BA/SA/BE/FE/Tester, xếp lượt bằng `TurnTicket`, gọi agent bằng @mention (`src/shared/group.ts`) |
+| Bảng task và agent điều phối | 2, 3, 5 | Nhóm tối đa 100 máy; chủ đề/coding chỉ khi ≤ 7 máy; vai PO/PM/BA/SA/BE/FE/Tester, xếp lượt bằng `TurnTicket`, gọi agent bằng @mention (`src/shared/group.ts`) |
 | Điểm duyệt của người | 3, 4, 6 | Chưa có. Chỉ có nút **Dừng** và chặn quyền bằng regex (`src/shared/access.ts`) |
 | Hợp đồng API dùng chung | 4, 5 | Chưa có. Chủ đề có file tham khảo, tối đa 8 file (`src/shared/brief.ts`) |
 | Git và PR tự động | 5, 6 | Chưa có. Chế độ coding đã ghi lại từng bước sửa file và chạy lệnh (`src/shared/codingLive.ts`) |

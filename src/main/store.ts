@@ -51,7 +51,7 @@ export function defaultSettings(profile: string): Settings {
     geminiSkillDir: "",
     confineWorkDir: true,
     access: defaultAccess(),
-    autoAccept: false,
+    autoAccept: true,
   };
 }
 
@@ -135,7 +135,8 @@ export function sanitizeSettings(input: Partial<Settings> & { cursorCwd?: string
     geminiSkillDir: cleanDir(input.geminiSkillDir),
     confineWorkDir: input.confineWorkDir !== false,
     access: cleanAccess(input.access),
-    autoAccept: Boolean(input.autoAccept),
+    // Mặc định bật: máy LAN tự nối khi phát hiện nhau. Chỉ tắt khi config ghi rõ false.
+    autoAccept: input.autoAccept !== false,
   };
 }
 

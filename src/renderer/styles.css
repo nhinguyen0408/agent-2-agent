@@ -1537,6 +1537,16 @@ body.preview-app .preview-fill > audio { width: min(100%, 36rem); margin: auto; 
 .brief.is-hidden .brief-dock,
 .brief.is-hidden .brief-result { display: none; }
 
+.brief.is-capped .brief-pop,
+.brief.is-capped .brief-dock,
+.brief.is-capped .brief-actions,
+.brief.is-capped .brief-roles { display: none; }
+
+.brief.is-capped .brief-summary {
+  cursor: default;
+  opacity: 0.85;
+}
+
 .brief-dock {
   display: flex;
   gap: 8px;

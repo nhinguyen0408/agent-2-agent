@@ -1,6 +1,19 @@
 import { CODING_TURN_MAX } from "./brief";
 
-export const GROUP_MAX = 5;
+/** Số máy tối đa trong một nhóm. */
+export const GROUP_MAX = 100;
+
+/** Chủ đề / coding brief chỉ dùng khi nhóm còn trong hạn mức này (≤). Quá mức thì tắt. */
+export const GROUP_BRIEF_MAX = 7;
+
+/**
+ * Kiểm tra nhóm còn đủ nhỏ để dùng chức năng chủ đề.
+ * @param memberCount - số máy hiện có trong nhóm
+ * @returns true nếu được bắt đầu / sửa / gia hạn chủ đề
+ */
+export function groupBriefAllowed(memberCount: number): boolean {
+  return memberCount > 0 && memberCount <= GROUP_BRIEF_MAX;
+}
 
 export const CODING_ROLES = ["po", "pm", "ba", "ux", "sa", "be", "fe", "fullstack", "mobile", "data", "devops", "security", "tester"] as const;
 
