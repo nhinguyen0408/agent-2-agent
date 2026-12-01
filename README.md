@@ -70,9 +70,9 @@ curl -X POST http://IP:CONG/trigger ^
 
 `GET /identity` và `GET /peers` không cần token.
 
-## Chấp nhận kết nối
+## Kết nối LAN
 
-Mặc định máy kia phải bấm **Chấp nhận**. Ô **Tự chấp nhận máy trong LAN** bỏ qua bước đó. Chỉ bật trên mạng nhà: máy lạ cùng Wi-Fi có thể kích agent.
+Mặc định ô **Tự động kết nối máy trong LAN** đang bật: khi hai máy phát hiện nhau (UDP multicast / quét localhost), cả hai tự nối và tự chấp nhận, không cần bấm **Kết nối** / **Chấp nhận**. Tắt ô này nếu muốn ghép tay từng máy. Chỉ nên bật trên mạng tin cậy: máy lạ cùng Wi-Fi có thể kích agent.
 
 ## Kiểm tra tự động
 

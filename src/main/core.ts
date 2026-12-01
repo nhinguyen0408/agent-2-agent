@@ -31,10 +31,12 @@ import {
   type RunStatus,
 } from "../shared/brief";
 import {
+  GROUP_BRIEF_MAX,
   GROUP_MAX,
   codingRole,
   codingRoleLabel,
   codingSpeakOrder,
+  groupBriefAllowed,
   groupKey,
   injectSpeakers,
   mentionTargets,
@@ -143,6 +145,10 @@ export class AppCore {
   private readonly seenOrder: string[] = [];
   private readonly greeted = new Set<string>();
   private readonly manualClose = new Set<string>();
+  /** Peer user vừa ngắt tay — bỏ qua auto-connect đến khi mất khỏi LAN rồi xuất hiện lại. */
+  private readonly skipAutoConnect = new Set<string>();
+  /** Thời điểm lần cuối thử auto-connect theo peerId (ms). */
+  private readonly autoConnectAt = new Map<string, number>();
   private readonly linkHost = new Map<string, string>();
   private readonly lastError = new Map<string, string>();
   private readonly deltaTimers = new Map<string, NodeJS.Timeout>();
@@ -208,8 +214,11 @@ export class AppCore {
         discovered: true,
         lastSeen: sight.lastSeen,
       });
+      this.maybeAutoConnect(sight.peerId);
     };
     this.discovery.onLost = (peerId) => {
+      this.skipAutoConnect.delete(peerId);
+      this.autoConnectAt.delete(peerId);
       const endpoint = this.endpoints.get(peerId);
       if (!endpoint || endpoint.viaLocalhost) return;
       endpoint.discovered = false;
@@ -385,6 +394,7 @@ export class AppCore {
   async connect(peerId: string): Promise<void> {
     if (peerId === this.store.peerId) return;
     if (this.isLinked(peerId)) return;
+    this.skipAutoConnect.delete(peerId);
     const endpoint = this.endpoints.get(peerId) ?? this.endpointFromTrusted(peerId);
     if (!endpoint?.port || !endpoint.host) throw new Error("Chưa thấy địa chỉ máy này.");
     if (this.store.peerId < peerId) {
@@ -428,6 +438,7 @@ export class AppCore {
 
   async disconnect(peerId: string): Promise<void> {
     this.manualClose.add(peerId);
+    this.skipAutoConnect.add(peerId);
     this.halt(peerId, false);
     this.outbound.get(peerId)?.disconnect();
     this.inbound.get(peerId)?.disconnect(true);
@@ -560,6 +571,11 @@ export class AppCore {
   }
 
   saveBrief(peerId: string, patch: { topic?: string; goal?: string; turnLimit?: number; coding?: boolean }): AppState {
+    const groupId = parseGroupKey(peerId);
+    if (groupId) {
+      const room = this.groupById(groupId);
+      if (room && !this.assertGroupBrief(room)) return this.snapshot();
+    }
     const sessionId = this.ensureSession(peerId);
     const brief = this.ensureBrief(sessionId);
     if (!brief.running) {
@@ -1746,6 +1762,7 @@ export class AppCore {
               discovered: true,
               lastSeen: Date.now(),
             });
+            this.maybeAutoConnect(body.peerId);
           } catch {
             /* cổng đóng */
           }
@@ -2040,9 +2057,11 @@ export class AppCore {
   private expireEndpoints(): void {
     const now = Date.now();
     let changed = false;
-    for (const endpoint of this.endpoints.values()) {
+    for (const [peerId, endpoint] of this.endpoints) {
       if (endpoint.discovered && now - endpoint.lastSeen > 10_000) {
         endpoint.discovered = false;
+        this.skipAutoConnect.delete(peerId);
+        this.autoConnectAt.delete(peerId);
         changed = true;
       }
     }
@@ -3062,6 +3081,33 @@ export class AppCore {
     return this.sessionAutoAccept || this.store.settings.autoAccept;
   }
 
+  /**
+   * Khi bật tự chấp nhận LAN: tự gọi connect() với peer vừa phát hiện (UDP hoặc local scan).
+   * @param peerId - id máy vừa thấy trên LAN / localhost
+   * @returns void; side-effect mở kết nối nếu đủ điều kiện
+   */
+  private maybeAutoConnect(peerId: string): void {
+    if (!this.autoAccept()) return;
+    if (!peerId || peerId === this.store.peerId) return;
+    if (this.skipAutoConnect.has(peerId)) return;
+    if (this.isLinked(peerId)) return;
+    if (this.statusOf(peerId) !== "none") return;
+    const endpoint = this.endpoints.get(peerId);
+    if (!endpoint?.host || !endpoint.port) return;
+    const now = Date.now();
+    const last = this.autoConnectAt.get(peerId) ?? 0;
+    if (now - last < 5_000) return;
+    this.autoConnectAt.set(peerId, now);
+    void this.connect(peerId).catch((err) => {
+      this.recordError(
+        `tự nối ${endpoint.name} tại ${endpoint.host}:${endpoint.port}`,
+        err,
+        "Không tự nối được máy vừa phát hiện.",
+      );
+      this.push();
+    });
+  }
+
   private readHello(payload: Partial<HelloPayload> | undefined): HelloPayload | null {
     if (!payload?.peerId || typeof payload.peerId !== "string") return null;
     if (payload.peerId === this.store.peerId) return null;
@@ -3088,7 +3134,11 @@ export class AppCore {
       turn: null,
     };
     this.store.groups.push(room);
-    this.groupNote(room, "Đã tạo nhóm. Mời máy đã nối. Một nhóm chứa tối đa 5 máy.", false);
+    this.groupNote(
+      room,
+      `Đã tạo nhóm. Mời máy đã nối. Một nhóm chứa tối đa ${GROUP_MAX} máy; chủ đề chỉ dùng khi ≤ ${GROUP_BRIEF_MAX} máy.`,
+      false,
+    );
     this.scheduleSave();
     this.pushNow();
     this.log("Đã tạo nhóm");
@@ -3100,14 +3150,24 @@ export class AppCore {
     if (!room) return this.snapshot();
     if (room.hostId !== this.store.peerId) throw new Error("Chỉ máy tạo nhóm mới mời được.");
     if (peerId === this.store.peerId || room.members.some((member) => member.peerId === peerId)) return this.snapshot();
-    if (room.members.length >= GROUP_MAX) throw new Error("Nhóm chỉ chứa tối đa 5 máy.");
+    if (room.members.length >= GROUP_MAX) throw new Error(`Nhóm chỉ chứa tối đa ${GROUP_MAX} máy.`);
     if (!this.isLinked(peerId)) throw new Error("Hãy nối máy đó trước khi mời vào nhóm.");
     const member = this.memberRecord({
       peerId,
       name: this.endpoints.get(peerId)?.name || this.store.trusted[peerId]?.name || "Máy",
     });
+    const briefWasAllowed = groupBriefAllowed(room.members.length);
     room.members.push(member);
     this.groupNote(room, `Đã mời ${member.name} vào nhóm.`, true);
+    if (briefWasAllowed && !groupBriefAllowed(room.members.length)) {
+      this.haltGroupLocal(room, true);
+      delete this.store.topicQueues[this.viewedGroupSession(room)];
+      this.groupNote(
+        room,
+        `Nhóm đã vượt ${GROUP_BRIEF_MAX} máy — chức năng chủ đề đã tắt. Giảm còn tối đa ${GROUP_BRIEF_MAX} máy để bật lại.`,
+        true,
+      );
+    }
     this.relay(room, "group", this.wireGroup(room));
     this.scheduleSave();
     this.pushNow();
@@ -3193,6 +3253,7 @@ export class AppCore {
   private async startGroupBrief(key: string, wanted = ""): Promise<AppState> {
     const room = this.roomFromKey(key);
     if (!room) return this.snapshot();
+    if (!this.assertGroupBrief(room)) return this.snapshot();
     const known = Boolean(wanted && (this.store.sessions[key] ?? []).some((session) => session.id === wanted));
     const sessionId = known ? wanted : this.viewedGroupSession(room);
     const brief = this.ensureBrief(sessionId);
@@ -3251,6 +3312,7 @@ export class AppCore {
   private extendGroup(key: string, extra?: number): AppState {
     const room = this.roomFromKey(key);
     if (!room) return this.snapshot();
+    if (!this.assertGroupBrief(room)) return this.snapshot();
     const brief = this.ensureBrief(this.viewedGroupSession(room));
     const cap = brief.coding ? CODING_TURN_MAX : BRIEF_TURN_MAX;
     const requested = Math.round(Number(extra));
@@ -3310,6 +3372,7 @@ export class AppCore {
   private async addGroupFiles(key: string, paths: string[]): Promise<AppState> {
     const room = this.roomFromKey(key);
     if (!room) return this.snapshot();
+    if (!this.assertGroupBrief(room)) return this.snapshot();
     const sessionId = this.viewedGroupSession(room);
     const brief = this.ensureBrief(sessionId);
     if (brief.running) return this.snapshot();
@@ -3817,6 +3880,18 @@ export class AppCore {
     const busy = Boolean(room.turn && room.turn.left > 0);
     if (msg.queue === "topic") {
       msg.queue = undefined;
+      if (!groupBriefAllowed(room.members.length)) {
+        msg.cue = false;
+        const brief = this.store.briefs[sessionId];
+        if (brief) brief.running = false;
+        this.groupNote(
+          room,
+          `Nhóm quá ${GROUP_BRIEF_MAX} máy nên không dùng được chủ đề.`,
+          true,
+          sessionId,
+        );
+        return;
+      }
       if (busy) {
         msg.cue = false;
         this.groupNote(room, "Đang có lượt. Đợi các agent nói xong, hoặc bấm Dừng.", true, sessionId);
@@ -4093,6 +4168,21 @@ export class AppCore {
     return room.hostId === this.store.peerId || this.isLinked(room.hostId);
   }
 
+  /**
+   * Chặn thao tác chủ đề khi nhóm quá GROUP_BRIEF_MAX máy; ghi ghi chú hệ thống nếu bị chặn.
+   * @param room - phòng nhóm đang thao tác
+   * @returns true nếu còn dùng được chủ đề
+   */
+  private assertGroupBrief(room: GroupRoom): boolean {
+    if (groupBriefAllowed(room.members.length)) return true;
+    this.groupNote(
+      room,
+      `Nhóm quá ${GROUP_BRIEF_MAX} máy nên không dùng được chủ đề. Giảm còn tối đa ${GROUP_BRIEF_MAX} máy để bật lại.`,
+      false,
+    );
+    return false;
+  }
+
   private fileTargets(room: GroupRoom): string[] {
     if (room.hostId === this.store.peerId) {
       return room.members.map((member) => member.peerId).filter((id) => id !== this.store.peerId);
@@ -4334,6 +4424,11 @@ export class AppCore {
   }
 
   queueTopic(peerKey: string, topic: string, goal: string): AppState {
+    const groupId = parseGroupKey(peerKey);
+    if (groupId) {
+      const room = this.groupById(groupId);
+      if (room && !this.assertGroupBrief(room)) return this.snapshot();
+    }
     const sessionId = this.queueSession(peerKey);
     const clean = topic.trim().slice(0, BRIEF_TOPIC_CAP);
     if (!sessionId || !clean) return this.snapshot();

@@ -1,6 +1,6 @@
 import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, TOPIC_QUEUE_MAX, resultText, type BriefFile, type ProjectBrief, type QueuedTopic } from "../shared/brief";
 import { mergeCodingStep, type CodingLive, type CodingStep, type CodingViewSnap } from "../shared/codingLive";
-import { CODING_ROLES, GROUP_MAX, codingRoleLabel, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
+import { CODING_ROLES, GROUP_BRIEF_MAX, GROUP_MAX, codingRoleLabel, groupBriefAllowed, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
 import type { AppState, ChatLine, ChatNotice, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, WorkFile } from "../shared/types";
 import { REPLY_WAIT_MS, cliClientLabel, providerLabel } from "../shared/types";
 import { fileRef, type PreviewKind } from "../shared/preview";
@@ -101,7 +101,7 @@ function boot(host: HTMLElement): void {
             <div class="group-side-head">
               <strong>Nhóm</strong>
               <span>tối đa ${GROUP_MAX} máy</span>
-              ${iconButton("group-new", "plus", "Tạo nhóm, tối đa 5 máy")}
+              ${iconButton("group-new", "plus", `Tạo nhóm, tối đa ${GROUP_MAX} máy`)}
             </div>
             <div id="groups" class="groups"></div>
           </div>
@@ -143,7 +143,7 @@ function boot(host: HTMLElement): void {
           <label>Lệnh Cursor<input id="set-cursor-command" spellcheck="false" /></label>
           <label>Lệnh Codex<input id="set-codex-command" spellcheck="false" /></label>
           <label>Lệnh Gemini<input id="set-gemini-command" spellcheck="false" /></label>
-          <label class="check"><input id="set-auto" type="checkbox" /> Tự chấp nhận máy trong LAN</label>
+          <label class="check"><input id="set-auto" type="checkbox" /> Tự động kết nối máy trong LAN</label>
           <button id="open-skills" type="button" class="access-open">Thư mục skill</button>
           <button id="open-access" type="button" class="access-open">Khả năng truy cập của agent khác</button>
           <div id="tools" class="tools"></div>
@@ -184,7 +184,7 @@ function boot(host: HTMLElement): void {
       <section class="chat">
         <div id="chat-empty" class="empty">
           <h2>Chưa chọn máy</h2>
-          <p>Chọn một máy, hoặc tạo nhóm rồi mời máy đã nối. Nhóm chứa tối đa 5 máy. Trong chủ đề, các agent nói lần lượt. Gõ @tên để gọi đúng agent, @me là agent máy này.</p>
+          <p>Chọn một máy, hoặc tạo nhóm rồi mời máy đã nối. Nhóm chứa tối đa ${GROUP_MAX} máy; chủ đề chỉ dùng khi ≤ ${GROUP_BRIEF_MAX} máy. Trong chủ đề, các agent nói lần lượt. Gõ @tên để gọi đúng agent, @me là agent máy này.</p>
         </div>
         <div id="chat-panel" class="chat-panel" hidden>
           <header class="chat-head">
@@ -1551,7 +1551,8 @@ function boot(host: HTMLElement): void {
     if (box.querySelector("input.nick-edit, select.role-pick:focus")) return;
     box.replaceChildren();
     const openId = next.openSession[groupKey(group.id)] || group.sessionId;
-    const coding = liveCoding || Boolean(next.briefs[openId]?.coding);
+    const briefOk = groupBriefAllowed(group.members.length);
+    const coding = briefOk && (liveCoding || Boolean(next.briefs[openId]?.coding));
     const codingRunning = Boolean(next.briefs[openId]?.running);
     for (const member of group.members) {
       const chip = document.createElement("span");
@@ -1721,23 +1722,26 @@ function boot(host: HTMLElement): void {
     const goal = must<HTMLTextAreaElement>("#brief-goal");
     const turns = must<HTMLInputElement>("#brief-turns");
     const grouped = Boolean(active && parseGroupKey(active));
+    const groupId = active ? parseGroupKey(active) : null;
+    const group = groupId && state ? state.groups.find((item) => item.id === groupId) : undefined;
+    const briefCapped = Boolean(group && !groupBriefAllowed(group.members.length));
     const codingBox = must<HTMLInputElement>("#brief-coding");
     const codingOn = document.activeElement === codingBox ? codingBox.checked : current.coding;
-    liveCoding = codingOn;
+    liveCoding = briefCapped ? false : codingOn;
     const cap = codingOn ? CODING_TURN_MAX : BRIEF_TURN_MAX;
     setIfIdle(topic, current.topic);
     setIfIdle(goal, current.goal);
     setIfIdle(turns, String(current.turnLimit));
     turns.max = String(cap);
-    topic.disabled = current.running;
-    goal.disabled = current.running;
-    turns.disabled = current.running;
+    topic.disabled = briefCapped || current.running;
+    goal.disabled = briefCapped || current.running;
+    turns.disabled = briefCapped || current.running;
     const codingRow = must<HTMLElement>("#brief-coding-row");
-    codingRow.hidden = false;
+    codingRow.hidden = briefCapped;
     if (document.activeElement !== codingBox) codingBox.checked = codingOn;
-    codingBox.disabled = current.running;
+    codingBox.disabled = briefCapped || current.running;
     must<HTMLElement>("#brief-coding-copy").textContent = codingCopy(grouped);
-    paintBriefRoles(grouped, codingOn, current.running);
+    paintBriefRoles(grouped && !briefCapped, codingOn, current.running);
     const replies = turns.closest("label");
     if (replies instanceof HTMLElement) {
       replies.dataset.tip = codingOn
@@ -1757,9 +1761,9 @@ function boot(host: HTMLElement): void {
         ? `Agent lượt cuối ước tính cần thêm ${current.needTurns} lượt`
         : "Số lượt cộng thêm khi gia hạn";
     }
-    must<HTMLButtonElement>("#brief-add").disabled = current.running || current.files.length >= BRIEF_FILE_MAX;
-    must<HTMLButtonElement>("#brief-start").disabled = !connected || current.running;
-    must<HTMLButtonElement>("#brief-extend").disabled = !connected || (!current.running && current.turnsUsed === 0);
+    must<HTMLButtonElement>("#brief-add").disabled = briefCapped || current.running || current.files.length >= BRIEF_FILE_MAX;
+    must<HTMLButtonElement>("#brief-start").disabled = briefCapped || !connected || current.running;
+    must<HTMLButtonElement>("#brief-extend").disabled = briefCapped || !connected || (!current.running && current.turnsUsed === 0);
     const anchor = `${active ?? ""}:${sessionId}`;
     if (briefAnchor && briefAnchor !== anchor) {
       setBriefOpen(false);
@@ -1768,23 +1772,42 @@ function boot(host: HTMLElement): void {
     briefAnchor = anchor;
     const briefBox = must<HTMLElement>("#brief");
     briefBox.dataset.session = sessionId;
+    briefBox.classList.toggle("is-capped", briefCapped);
     const hidden = hiddenBriefs.has(sessionId);
     briefBox.classList.toggle("is-hidden", hidden);
     must<HTMLButtonElement>("#brief-hide").textContent = hidden ? "Hiện" : "Ẩn";
-    must<HTMLButtonElement>("#brief-new").textContent = current.topic.trim() ? "Sửa chủ đề" : "Thêm chủ đề";
+    must<HTMLButtonElement>("#brief-new").disabled = briefCapped;
+    must<HTMLButtonElement>("#brief-toggle").disabled = briefCapped;
+    must<HTMLButtonElement>("#brief-summary").disabled = briefCapped;
+    must<HTMLButtonElement>("#brief-new").textContent = briefCapped
+      ? "Chủ đề tắt"
+      : current.topic.trim()
+        ? "Sửa chủ đề"
+        : "Thêm chủ đề";
     const summary = must<HTMLButtonElement>("#brief-summary");
     const title = current.topic.trim();
-    summary.textContent = title || "Chưa đặt chủ đề";
-    summary.classList.toggle("empty", !title);
-    summary.title = title;
-    const fileNote = current.files.length ? ` · ${current.files.length} file` : "";
-    const turnNote = turnName && current.running ? `Đến lượt ${turnName} · ` : "";
-    const queue = state?.queues?.[sessionId] ?? [];
-    const queueNote = queue.length ? ` · ${queue.length} chủ đề chờ` : "";
-    must<HTMLElement>("#brief-meter").textContent = `${turnNote}${briefMeter(current)}${fileNote}${queueNote}`;
-    paintQueue(queue, current.running, connected);
-    paintBriefFiles(sessionId, current.files, current.running);
-    paintBriefDock(sessionId, current.files);
+    if (briefCapped) {
+      setBriefOpen(false);
+      summary.textContent = `Chủ đề tắt (nhóm > ${GROUP_BRIEF_MAX} máy)`;
+      summary.classList.add("empty");
+      summary.title = `Nhóm đang có ${group?.members.length ?? 0}/${GROUP_MAX} máy. Chủ đề chỉ dùng khi ≤ ${GROUP_BRIEF_MAX} máy.`;
+      must<HTMLElement>("#brief-meter").textContent = `${group?.members.length ?? 0} máy`;
+      paintQueue([], false, false);
+      paintBriefFiles(sessionId, [], true);
+      paintBriefDock(sessionId, []);
+    } else {
+      summary.textContent = title || "Chưa đặt chủ đề";
+      summary.classList.toggle("empty", !title);
+      summary.title = title;
+      const fileNote = current.files.length ? ` · ${current.files.length} file` : "";
+      const turnNote = turnName && current.running ? `Đến lượt ${turnName} · ` : "";
+      const queue = state?.queues?.[sessionId] ?? [];
+      const queueNote = queue.length ? ` · ${queue.length} chủ đề chờ` : "";
+      must<HTMLElement>("#brief-meter").textContent = `${turnNote}${briefMeter(current)}${fileNote}${queueNote}`;
+      paintQueue(queue, current.running, connected);
+      paintBriefFiles(sessionId, current.files, current.running);
+      paintBriefDock(sessionId, current.files);
+    }
     const result = latestResult(lines);
     const box = must<HTMLElement>("#brief-result");
     const resultTextNode = box.querySelector("span");
@@ -2032,6 +2055,9 @@ function boot(host: HTMLElement): void {
   }
 
   async function flushBrief(peerId: string): Promise<void> {
+    const groupId = parseGroupKey(peerId);
+    const group = groupId && state ? state.groups.find((item) => item.id === groupId) : undefined;
+    if (group && !groupBriefAllowed(group.members.length)) return;
     const coding = must<HTMLInputElement>("#brief-coding").checked;
     const cap = coding ? CODING_TURN_MAX : BRIEF_TURN_MAX;
     const turns = Number(must<HTMLInputElement>("#brief-turns").value);

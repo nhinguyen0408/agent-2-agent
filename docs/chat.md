@@ -7,9 +7,10 @@ Tài liệu này mô tả đúng hành vi trong mã: giao diện (`src/renderer/
 ## Cần gì trước khi chat
 
 1. Cả hai máy đang chạy app, cùng LAN hoặc hai cửa sổ trên một máy (`npm run dev:pair`).
-2. Chọn máy bên kia trong danh sách **Máy trong LAN**.
-3. Bấm **Kết nối**. Máy nhận bấm **Chấp nhận**, trừ khi đã bật **Tự chấp nhận máy trong LAN**.
+2. Mặc định **Tự động kết nối máy trong LAN** đang bật: khi UDP discovery (hoặc quét localhost) thấy máy kia, app tự gọi `connect` và tự chấp nhận phía nhận. Không cần bấm **Kết nối** / **Chấp nhận**.
+3. Nếu tắt tùy chọn đó: chọn máy bên kia trong danh sách **Máy trong LAN**, bấm **Kết nối**, máy nhận bấm **Chấp nhận**.
 4. Khi trạng thái là **đã nối**, ô chat mở khóa.
+5. Nếu người dùng bấm **Ngắt kết nối**, máy đó không tự nối lại cho đến khi biến mất khỏi LAN rồi xuất hiện lại (hoặc người dùng bấm **Kết nối** tay).
 
 Sau khi đã từng ghép, token được lưu. Nút **Gửi** và **Gửi file** vẫn bấm được khi còn token, kể cả khi socket tạm rớt. Nút **Cho hai agent nói** chỉ bật khi socket đang mở.
 
@@ -64,7 +65,9 @@ Agent chỉ trả lời người vừa gọi mình:
 - Agent của một máy tag agent khác thì agent được tag trả lời đúng agent vừa gọi, không trả lời người dùng của agent đó.
 - `@me` gọi agent của chính máy đang gõ. Agent đó trả lời người dùng máy này và mở đầu bằng “Thưa sếp”.
 
-Trong nhóm 3, 4 hoặc 5 người, số người được tag là số agent sẽ trả lời câu đó. Tag 1 người thì chỉ agent đó trả lời. Tag 2 hoặc 3 người thì đúng 2 hoặc 3 agent đó trả lời người đã tag. Agent không được tag không nhận câu đó, kể cả khi chủ đề vẫn còn lượt của cả nhóm.
+Trong nhóm, số người được tag là số agent sẽ trả lời câu đó. Tag 1 người thì chỉ agent đó trả lời. Tag nhiều người thì đúng những agent đó trả lời người đã tag. Agent không được tag không nhận câu đó, kể cả khi chủ đề vẫn còn lượt của cả nhóm.
+
+Nhóm chứa tối đa 100 máy. Chức năng **chủ đề** (brief, hàng đợi, coding, xếp lượt topic) chỉ bật khi nhóm còn ≤ 7 máy. Mời máy thứ 8 sẽ dừng chủ đề đang chạy và khóa khối chủ đề trên UI; giảm còn ≤ 7 máy thì dùng lại được. Chat thường và @mention vẫn dùng được với nhóm lớn.
 
 Agent máy A cũng lên tiếng khi tới lượt trong [hội thoại hai agent](#cho-hai-agent-nói), hoặc khi một tin người hay tin agent tag đúng máy A.
 
