@@ -11,8 +11,8 @@ const api: LanApi = {
   disconnect: (peerId: string) => ipcRenderer.invoke(IPC.disconnect, peerId) as Promise<void>,
   accept: (peerId: string) => ipcRenderer.invoke(IPC.accept, peerId) as Promise<void>,
   reject: (peerId: string) => ipcRenderer.invoke(IPC.reject, peerId) as Promise<void>,
-  send: (peerId: string, text: string, attachmentPath?: string) =>
-    ipcRenderer.invoke(IPC.send, peerId, text, attachmentPath) as Promise<void>,
+  send: (peerId: string, text: string, attachmentPath?: string, replyToId?: string) =>
+    ipcRenderer.invoke(IPC.send, peerId, text, attachmentPath, replyToId) as Promise<void>,
   pickDiscuss: () => ipcRenderer.invoke(IPC.pickDiscuss) as Promise<string | null>,
   dialogue: (peerId: string, topic: string, replies: number) =>
     ipcRenderer.invoke(IPC.dialogue, peerId, topic, replies) as Promise<void>,
@@ -33,6 +33,12 @@ const api: LanApi = {
   setNickname: (peerId, nickname) => ipcRenderer.invoke(IPC.setNickname, peerId, nickname) as Promise<AppState>,
   deleteSession: (peerId, sessionId) => ipcRenderer.invoke(IPC.deleteSession, peerId, sessionId) as Promise<AppState>,
   summarizeSession: (peerId, sessionId) => ipcRenderer.invoke(IPC.summarizeSession, peerId, sessionId) as Promise<void>,
+  summarizeSelection: (peerId, sessionId, lineIds, mode, request) =>
+    ipcRenderer.invoke(IPC.summarizeSelection, peerId, sessionId, lineIds, mode, request) as Promise<void>,
+  createTodo: (peerId, sessionId, lineId, title) =>
+    ipcRenderer.invoke(IPC.createTodo, peerId, sessionId, lineId, title) as Promise<AppState>,
+  updateTodo: (id, patch) => ipcRenderer.invoke(IPC.updateTodo, id, patch) as Promise<AppState>,
+  deleteTodo: (id) => ipcRenderer.invoke(IPC.deleteTodo, id) as Promise<AppState>,
   endAgentSession: (peerId) => ipcRenderer.invoke(IPC.endAgentSession, peerId) as Promise<AppState>,
   stop: (peerId: string) => ipcRenderer.invoke(IPC.stop, peerId) as Promise<void>,
   pickCwd: () => ipcRenderer.invoke(IPC.pickCwd) as Promise<string | null>,

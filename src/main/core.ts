@@ -57,7 +57,9 @@ import {
 import type {
   ActivityPatch,
   AppState,
+  ChatDigest,
   ChatLine,
+  ChatReplyRef,
   ChatSession,
   CliReport,
   DiscussFile,
@@ -68,6 +70,8 @@ import type {
   PeerView,
   ProviderId,
   Settings,
+  TodoStatus,
+  TodoTask,
   WireBrief,
   WireChat,
   WireDelta,
@@ -327,6 +331,7 @@ export class AppCore {
         members: room.members.map((member) => this.memberRecord(member)),
       })),
       nicknames: { ...this.store.nicknames },
+      todos: this.store.todos.map((task) => ({ ...task })),
       logs: [...this.logs],
     };
   }
@@ -491,9 +496,9 @@ export class AppCore {
     this.system(peerId, "Đã từ chối kết nối.");
   }
 
-  async sendHuman(peerId: string, text: string, attachmentPath?: string): Promise<void> {
+  async sendHuman(peerId: string, text: string, attachmentPath?: string, replyToId?: string): Promise<void> {
     if (parseGroupKey(peerId)) {
-      await this.sendGroup(peerId, text, attachmentPath);
+      await this.sendGroup(peerId, text, attachmentPath, replyToId);
       return;
     }
     const clean = text.trim().slice(0, LINE_CAP);
@@ -510,6 +515,8 @@ export class AppCore {
     this.nameSession(peerId, sessionId, spoken);
     const line = this.makeLine(peerId, this.store.peerId, this.store.settings.name, "human", spoken);
     line.mentions = mentionTargets(spoken, this.mentionPeople(peerId));
+    const replyTo = this.replyRef(sessionId, replyToId);
+    if (replyTo) line.replyTo = replyTo;
     if (attachment) {
       line.attachment = attachment;
       const preview = fileRef(attachment.path);
@@ -1444,6 +1451,7 @@ export class AppCore {
       attachment,
       file: attachment ? fileRef(attachment.path) ?? undefined : undefined,
       mentions: Array.isArray(msg.mentions) ? mentionTargets(msg.text, msg.mentions) : undefined,
+      replyTo: cleanReplyRef(msg.replyTo),
     });
     if (!this.remember(msg.id)) {
       this.pushNow();
@@ -1618,6 +1626,7 @@ export class AppCore {
               : undefined,
             together: room ? "cả nhóm" : undefined,
             replyTo: this.tagCall(bound),
+            focusReply: this.focusReply(bound),
             resume: Boolean(link),
             sessionId: link?.id,
             sessionTitle: this.sessionTitle(bound),
@@ -1964,8 +1973,60 @@ export class AppCore {
   }
 
   private turnText(line: ChatLine): string {
+    const quote = line.replyTo
+      ? `[Trả lời tin của ${line.replyTo.fromName}]: ${line.replyTo.text.replace(/\s+/g, " ").trim().slice(0, 400)}\n`
+      : "";
     const note = line.attachment ? this.attachmentNote(line.attachment) : "";
-    return `${line.text.trim()}${note}`.trim();
+    return `${quote}${line.text.trim()}${note}`.trim();
+  }
+
+  private replyRef(sessionId: string, replyToId?: string): ChatReplyRef | undefined {
+    const id = String(replyToId ?? "").trim();
+    if (!id) return undefined;
+    const source = this.findLine(sessionId, id);
+    if (!source || source.aside || source.kind === "system") return undefined;
+    const text = source.text.replace(/\s+/g, " ").trim().slice(0, 280);
+    if (!text && !source.attachment) return undefined;
+    const label = source.attachment ? `${text || source.attachment.name}`.trim() : text;
+    return {
+      id: source.id,
+      fromName: source.kind === "agent" ? `${source.fromName} · agent` : source.fromName,
+      text: label.slice(0, 280),
+      kind: source.kind,
+    };
+  }
+
+  private focusReply(sessionId: string): { fromName: string; text: string } | undefined {
+    const caller = this.latestCaller(sessionId);
+    if (!caller?.replyTo) return undefined;
+    const text = caller.replyTo.text.replace(/\s+/g, " ").trim();
+    if (!text) return undefined;
+    return { fromName: caller.replyTo.fromName, text };
+  }
+
+  private selectionBody(sessionId: string, lineIds: string[]): string {
+    const wanted = new Set(lineIds.map((id) => String(id || "").trim()).filter(Boolean));
+    const lines = this.store.transcripts[sessionId] ?? [];
+    const bits: string[] = [];
+    for (const line of lines) {
+      if (!wanted.has(line.id) || line.pending || line.aside || line.kind === "system") continue;
+      const text = line.text.replace(/\s+/g, " ").trim();
+      const who = line.kind === "agent" ? `${line.fromName} · agent` : line.fromName;
+      const stamp = new Date(line.createdAt).toLocaleString("vi-VN");
+      const head = `${who} (${stamp}): ${text || "(không có chữ)"}`;
+      const attach = line.attachment
+        ? `\n[File đính kèm ${line.attachment.name} · ${line.attachment.kind}]\nĐường dẫn: ${line.attachment.path}${
+            line.attachment.excerpt?.trim()
+              ? `\nNội dung đã đọc:\n${line.attachment.excerpt.trim().slice(0, 2500)}`
+              : "\nHãy mở file tại đường dẫn trên nếu cần chi tiết hơn."
+          }`
+        : "";
+      bits.push(`${head}${attach}`.slice(0, 4500));
+    }
+    const body = bits.join("\n\n");
+    const cap = 12_000;
+    if (body.length <= cap) return body;
+    return `${body.slice(0, cap)}\n\n(Phần còn lại đã rút gọn.)`;
   }
 
   private attachmentNote(file: DiscussFile): string {
@@ -2622,15 +2683,173 @@ export class AppCore {
   async summarizeSession(viewPeerId: string, sourceSessionId: string): Promise<void> {
     const source = this.sessionRecord(sourceSessionId);
     if (!source) throw new Error("Không thấy phiên cần tóm tắt.");
-    const viewId = this.openChatSession(viewPeerId);
-    if (!viewId) throw new Error("Hãy mở một phiên để nhận bản tóm tắt.");
-    if (this.aborts.has(viewPeerId) || this.aborts.has(this.summaryKey(viewPeerId))) {
-      throw new Error("Agent đang bận. Hãy đợi hoặc bấm Dừng.");
-    }
     const body = this.summaryBody(sourceSessionId);
     if (!body.trim()) throw new Error("Phiên này chưa có nội dung để tóm tắt.");
+    await this.runDigest({
+      viewPeerId,
+      title: `Tóm tắt phiên · ${source.title || "Phiên"}`,
+      peerName: source.title || "Phiên",
+      body,
+      mode: "brief",
+      sourceCount: (this.store.transcripts[sourceSessionId] ?? []).filter((line) => !line.pending && !line.aside && line.kind !== "system" && line.text.trim()).length,
+      summary: { title: source.title || "Phiên", sessionId: source.id, mode: "brief" },
+    });
+  }
+
+  async createTodo(peerId: string, sessionId: string, lineId: string, title: string): Promise<AppState> {
+    const cleanTitle = String(title ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+    if (!cleanTitle) throw new Error("Hãy nhập tên task.");
+    const session = this.sessionRecord(sessionId);
+    if (!session || session.peerId !== peerId) throw new Error("Không thấy phiên của tin tổng hợp.");
+    const line = this.findLine(sessionId, lineId);
+    if (!line || !(line.aside || line.digest)) throw new Error("Chỉ tạo task từ tin tổng hợp.");
+    const source = line.text.trim();
+    if (!source || line.pending) throw new Error("Đợi tin tổng hợp xong rồi mới tạo task.");
+    const now = Date.now();
+    const task: TodoTask = {
+      id: randomUUID(),
+      title: cleanTitle,
+      description: "Đang tạo mô tả…",
+      status: "todo",
+      createdAt: now,
+      updatedAt: now,
+      peerId,
+      sessionId,
+      lineId,
+      pending: true,
+    };
+    this.store.todos.unshift(task);
+    this.scheduleSave();
+    this.pushNow();
+    const key = `todo:${task.id}`;
+    const controller = new AbortController();
+    this.aborts.set(key, controller);
+    try {
+      const settings = this.store.settings;
+      const result = await this.agents.reply({
+        peerId: key,
+        selfName: settings.name,
+        peerName: cleanTitle,
+        history: [{ role: "user", text: source.slice(0, 8000), speaker: "Nguồn" }],
+        signal: controller.signal,
+        summary: { title: cleanTitle, sessionId, mode: "todo" },
+        resume: false,
+        workDir: settings.workDir,
+        confine: settings.confineWorkDir,
+        access: [],
+        onDelta: () => undefined,
+      });
+      const found = this.store.todos.find((item) => item.id === task.id);
+      if (found) {
+        found.description = cleanTodoDesc(result.text) || "Chưa có mô tả.";
+        found.pending = false;
+        found.updatedAt = Date.now();
+      }
+      this.scheduleSave();
+      this.pushNow();
+    } catch (err) {
+      const found = this.store.todos.find((item) => item.id === task.id);
+      if (found) {
+        found.pending = false;
+        found.description = err instanceof Error ? err.message : "Không tạo được mô tả.";
+        found.updatedAt = Date.now();
+      }
+      this.scheduleSave();
+      this.pushNow();
+    } finally {
+      if (this.aborts.get(key) === controller) this.aborts.delete(key);
+      void this.agents.drop(key);
+    }
+    return this.snapshot();
+  }
+
+  updateTodo(id: string, patch: { title?: string; status?: TodoStatus; description?: string }): AppState {
+    const task = this.store.todos.find((item) => item.id === String(id ?? "").trim());
+    if (!task) throw new Error("Không thấy task.");
+    if (typeof patch.title === "string") {
+      const title = patch.title.replace(/\s+/g, " ").trim().slice(0, 120);
+      if (!title) throw new Error("Tên task không được trống.");
+      task.title = title;
+    }
+    if (patch.status === "todo" || patch.status === "doing" || patch.status === "done") task.status = patch.status;
+    if (typeof patch.description === "string") task.description = patch.description.trim().slice(0, 2000);
+    task.updatedAt = Date.now();
+    this.scheduleSave();
+    this.pushNow();
+    return this.snapshot();
+  }
+
+  deleteTodo(id: string): AppState {
+    const clean = String(id ?? "").trim();
+    const before = this.store.todos.length;
+    this.store.todos = this.store.todos.filter((item) => item.id !== clean);
+    if (this.store.todos.length === before) throw new Error("Không thấy task.");
+    const key = `todo:${clean}`;
+    this.aborts.get(key)?.abort();
+    void this.agents.drop(key);
+    this.scheduleSave();
+    this.pushNow();
+    return this.snapshot();
+  }
+
+  async summarizeSelection(
+    viewPeerId: string,
+    sessionId: string,
+    lineIds: string[],
+    mode: "detail" | "brief",
+    request?: string,
+  ): Promise<void> {
+    const openId = this.openChatSession(viewPeerId);
+    if (!openId) throw new Error("Hãy mở một phiên để nhận bản tổng hợp.");
+    if (openId !== sessionId) throw new Error("Chỉ tổng hợp được tin trong phiên đang mở.");
+    const ids = [...new Set(lineIds.map((id) => String(id || "").trim()).filter(Boolean))].slice(0, 80);
+    if (!ids.length) throw new Error("Hãy chọn ít nhất một tin nhắn.");
+    const body = this.selectionBody(sessionId, ids);
+    if (!body.trim()) throw new Error("Các tin đã chọn chưa có nội dung để tổng hợp.");
+    const extra = String(request ?? "").trim().slice(0, 500);
+    const label = mode === "detail" ? "Tổng hợp chi tiết" : "Tóm tắt nội dung";
+    await this.runDigest({
+      viewPeerId,
+      title: `${label} · ${ids.length} tin`,
+      peerName: `${ids.length} tin đã chọn`,
+      body,
+      mode,
+      request: extra,
+      sourceCount: ids.length,
+      summary: {
+        title: `${label} · ${ids.length} tin`,
+        sessionId,
+        mode,
+        request: extra || undefined,
+      },
+    });
+  }
+
+  private async runDigest(input: {
+    viewPeerId: string;
+    title: string;
+    peerName: string;
+    body: string;
+    mode: "detail" | "brief";
+    request?: string;
+    sourceCount: number;
+    summary: { title: string; sessionId: string; mode?: "detail" | "brief"; request?: string };
+  }): Promise<void> {
+    const viewId = this.openChatSession(input.viewPeerId);
+    if (!viewId) throw new Error("Hãy mở một phiên để nhận bản tổng hợp.");
+    if (this.aborts.has(input.viewPeerId) || this.aborts.has(this.summaryKey(input.viewPeerId))) {
+      throw new Error("Agent đang bận. Hãy đợi hoặc bấm Dừng.");
+    }
     const id = randomUUID();
     const createdAt = Date.now();
+    const digest: ChatDigest = {
+      mode: input.mode,
+      title: input.title,
+      byName: this.store.settings.name,
+      byPeerId: this.store.peerId,
+      sourceCount: input.sourceCount,
+      request: input.request || undefined,
+    };
     this.upsertLine(viewId, {
       id,
       fromPeerId: this.store.peerId,
@@ -2640,20 +2859,21 @@ export class AppCore {
       pending: true,
       createdAt,
       aside: true,
+      digest,
     });
     this.pushNow();
     const controller = new AbortController();
-    const key = this.summaryKey(viewPeerId);
+    const key = this.summaryKey(input.viewPeerId);
     this.aborts.set(key, controller);
     try {
       const settings = this.store.settings;
       const result = await this.agents.reply({
         peerId: key,
         selfName: settings.name,
-        peerName: source.title || "Phiên",
-        history: [{ role: "user", text: body, speaker: "Hội thoại" }],
+        peerName: input.peerName,
+        history: [{ role: "user", text: input.body, speaker: "Nguồn" }],
         signal: controller.signal,
-        summary: { title: source.title || "Phiên", sessionId: source.id },
+        summary: input.summary,
         resume: false,
         workDir: settings.workDir,
         confine: settings.confineWorkDir,
@@ -2667,28 +2887,30 @@ export class AppCore {
         },
       });
       if (controller.signal.aborted) {
-        this.finishAborted(viewId, id, "Đã dừng tóm tắt.");
+        this.finishAborted(viewId, id, "Đã dừng tổng hợp.");
         this.pushNow();
         return;
       }
       const line = this.findLine(viewId, id);
       if (line) {
-        line.text = result.text.trim() || "Không có nội dung tóm tắt.";
+        line.text = withDigestTitle(result.text.trim() || "Không có nội dung tổng hợp.", digest.title);
         line.pending = false;
+        line.digest = digest;
       }
       this.scheduleSave();
       this.pushNow();
     } catch (err) {
       if (controller.signal.aborted) {
-        this.finishAborted(viewId, id, "Đã dừng tóm tắt.");
+        this.finishAborted(viewId, id, "Đã dừng tổng hợp.");
         this.pushNow();
         return;
       }
       const line = this.findLine(viewId, id);
-      const message = err instanceof Error ? err.message : "Không tóm tắt được phiên.";
+      const message = err instanceof Error ? err.message : "Không tổng hợp được nội dung.";
       if (line) {
         line.pending = false;
         line.text = line.text.trim() ? `${line.text}\n\n${message}` : message;
+        line.digest = digest;
       }
       this.scheduleSave();
       this.pushNow();
@@ -3053,6 +3275,7 @@ export class AppCore {
           }
         : undefined,
       mentions: line.mentions,
+      replyTo: line.replyTo,
     };
   }
 
@@ -3211,7 +3434,7 @@ export class AppCore {
     return this.snapshot();
   }
 
-  private async sendGroup(key: string, text: string, attachmentPath?: string): Promise<void> {
+  private async sendGroup(key: string, text: string, attachmentPath?: string, replyToId?: string): Promise<void> {
     const room = this.roomFromKey(key);
     if (!room) return;
     if (!this.groupReachable(room)) {
@@ -3232,6 +3455,8 @@ export class AppCore {
     this.nameSession(key, sessionId, spoken);
     const line = this.makeLine(key, this.store.peerId, this.store.settings.name, "human", spoken);
     line.mentions = mentions;
+    const replyTo = this.replyRef(sessionId, replyToId);
+    if (replyTo) line.replyTo = replyTo;
     if (attachment) {
       line.attachment = attachment;
       const preview = fileRef(attachment.path);
@@ -3529,6 +3754,7 @@ export class AppCore {
       attachment,
       file: attachment ? fileRef(attachment.path) ?? undefined : undefined,
       mentions: Array.isArray(msg.mentions) ? msg.mentions.filter((item) => item?.peerId && item.name).slice(0, 8) : undefined,
+      replyTo: cleanReplyRef(msg.replyTo),
     });
     if (msg.brief) this.applyBrief(groupKey(room.id), sessionId, msg.brief);
     if (!this.remember(msg.id)) {
@@ -3768,6 +3994,7 @@ export class AppCore {
         attachment,
         file: attachment ? fileRef(attachment.path) ?? undefined : undefined,
         mentions: line.mentions,
+        replyTo: cleanReplyRef(line.replyTo),
       });
       this.remember(line.id);
     }
@@ -4888,6 +5115,34 @@ export class AppCore {
 function voiceName(name: string, agent: boolean): string {
   const clean = name.replace(/\s+/g, " ").trim() || "Máy";
   return agent ? `${clean} · agent` : clean;
+}
+
+function cleanReplyRef(raw: unknown): ChatReplyRef | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const row = raw as Partial<ChatReplyRef>;
+  const id = String(row.id ?? "").trim();
+  const fromName = String(row.fromName ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+  const text = String(row.text ?? "").replace(/\s+/g, " ").trim().slice(0, 280);
+  const kind = row.kind === "agent" || row.kind === "system" || row.kind === "human" ? row.kind : "human";
+  if (!id || id.length > 80 || !fromName || !text) return undefined;
+  return { id, fromName, text, kind };
+}
+
+function withDigestTitle(text: string, title: string): string {
+  const clean = text.trim();
+  const heading = title.replace(/\s+/g, " ").trim();
+  if (!heading) return clean;
+  if (/^#\s+/m.test(clean)) return clean;
+  return `## ${heading}\n\n${clean || "Không có nội dung."}`;
+}
+
+function cleanTodoDesc(text: string): string {
+  return text
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^[-*]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 2000);
 }
 
 function clipLog(text: string, max: number): string {

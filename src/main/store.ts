@@ -6,7 +6,7 @@ import { app } from "electron";
 import { sanitizeBrief, sanitizeQueue, type ProjectBrief, type QueuedTopic } from "../shared/brief";
 import { sanitizeMembers, type GroupRoom } from "../shared/group";
 import { cleanAccess, defaultAccess } from "../shared/access";
-import type { ChatLine, ChatSession, CliLinks, Settings } from "../shared/types";
+import type { ChatLine, ChatSession, CliLinks, Settings, TodoStatus, TodoTask } from "../shared/types";
 import { normalizeProvider } from "../shared/types";
 
 export type TrustedPeer = {
@@ -28,6 +28,7 @@ type Disk = {
   groups?: GroupRoom[];
   nicknames?: Record<string, string>;
   topicQueues?: Record<string, TopicQueue>;
+  todos?: TodoTask[];
 };
 
 export type TopicQueue = {
@@ -67,6 +68,7 @@ export class Store {
   groups: GroupRoom[];
   nicknames: Record<string, string>;
   topicQueues: Record<string, TopicQueue>;
+  todos: TodoTask[];
 
   constructor(profile: string) {
     this.file = path.join(app.getPath("userData"), "config.json");
@@ -83,6 +85,7 @@ export class Store {
     this.groups = sanitizeGroups(disk?.groups);
     this.nicknames = sanitizeNicknames(disk?.nicknames);
     this.topicQueues = sanitizeTopicQueues(disk?.topicQueues);
+    this.todos = sanitizeTodos(disk?.todos);
     for (const lines of Object.values(this.transcripts)) {
       for (const line of lines) {
         if (line.pending) {
@@ -105,6 +108,7 @@ export class Store {
       groups: this.groups,
       nicknames: this.nicknames,
       topicQueues: this.topicQueues,
+      todos: this.todos,
     };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;
@@ -168,6 +172,38 @@ function sanitizeNicknames(input: unknown): Record<string, string> {
     if (Object.keys(nicknames).length >= 200) break;
   }
   return nicknames;
+}
+
+function sanitizeTodos(input: unknown): TodoTask[] {
+  if (!Array.isArray(input)) return [];
+  const todos: TodoTask[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Partial<TodoTask>;
+    const id = String(raw.id ?? "").trim();
+    const title = String(raw.title ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const peerId = String(raw.peerId ?? "").trim().slice(0, 120);
+    const sessionId = String(raw.sessionId ?? "").trim();
+    const lineId = String(raw.lineId ?? "").trim();
+    if (!id || id.length > 80 || !title || !peerId || !sessionId || sessionId.length > 80 || !lineId || lineId.length > 80) continue;
+    const status: TodoStatus = raw.status === "doing" || raw.status === "done" || raw.status === "todo" ? raw.status : "todo";
+    const createdAt = Number(raw.createdAt) || Date.now();
+    const updatedAt = Number(raw.updatedAt) || createdAt;
+    todos.push({
+      id,
+      title,
+      description: String(raw.description ?? "").trim().slice(0, 2000),
+      status,
+      createdAt,
+      updatedAt,
+      peerId,
+      sessionId,
+      lineId,
+      pending: Boolean(raw.pending),
+    });
+    if (todos.length >= 300) break;
+  }
+  return todos;
 }
 
 function readDisk(file: string): Disk | null {

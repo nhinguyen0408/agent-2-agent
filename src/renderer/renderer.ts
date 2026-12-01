@@ -1,7 +1,7 @@
 import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, TOPIC_QUEUE_MAX, resultText, type BriefFile, type ProjectBrief, type QueuedTopic } from "../shared/brief";
 import { mergeCodingStep, type CodingLive, type CodingStep, type CodingViewSnap } from "../shared/codingLive";
 import { CODING_ROLES, GROUP_BRIEF_MAX, GROUP_MAX, codingRoleLabel, groupBriefAllowed, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
-import type { AppState, ChatLine, ChatNotice, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, WorkFile } from "../shared/types";
+import type { AppState, ChatLine, ChatNotice, ChatReplyRef, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
 import { REPLY_WAIT_MS, cliClientLabel, providerLabel } from "../shared/types";
 import { fileRef, type PreviewKind } from "../shared/preview";
 import { ACCESS_LEVELS, ACCESS_ROLES, defaultAccess } from "../shared/access";
@@ -18,7 +18,7 @@ declare global {
       disconnect: (peerId: string) => Promise<void>;
       accept: (peerId: string) => Promise<void>;
       reject: (peerId: string) => Promise<void>;
-      send: (peerId: string, text: string, attachmentPath?: string) => Promise<void>;
+      send: (peerId: string, text: string, attachmentPath?: string, replyToId?: string) => Promise<void>;
       pickDiscuss: () => Promise<string | null>;
       dialogue: (peerId: string, topic: string, replies: number) => Promise<void>;
       saveBrief: (peerId: string, patch: { topic: string; goal: string; turnLimit: number; coding?: boolean }) => Promise<AppState>;
@@ -38,6 +38,16 @@ declare global {
       setNickname: (peerId: string, nickname: string) => Promise<AppState>;
       deleteSession: (peerId: string, sessionId: string) => Promise<AppState>;
       summarizeSession: (peerId: string, sessionId: string) => Promise<void>;
+      summarizeSelection: (
+        peerId: string,
+        sessionId: string,
+        lineIds: string[],
+        mode: "detail" | "brief",
+        request?: string,
+      ) => Promise<void>;
+      createTodo: (peerId: string, sessionId: string, lineId: string, title: string) => Promise<AppState>;
+      updateTodo: (id: string, patch: { title?: string; status?: TodoStatus; description?: string }) => Promise<AppState>;
+      deleteTodo: (id: string) => Promise<AppState>;
       endAgentSession: (peerId: string) => Promise<AppState>;
       createSession: (peerId: string) => Promise<AppState>;
       openSession: (peerId: string, sessionId: string) => Promise<AppState>;
@@ -66,6 +76,7 @@ declare global {
 let mentionFaces: GroupMember[] = [];
 let mentionNicks: Record<string, string> = {};
 let mentionSelf = "";
+let todoIndex: TodoTask[] = [];
 
 const root = document.querySelector<HTMLDivElement>("#app");
 if (!root) throw new Error("Thiếu #app");
@@ -83,6 +94,10 @@ function boot(host: HTMLElement): void {
         ${iconButton("nav-toggle", "sidebar", "Thu gọn thanh bên")}
         ${iconButton("", "people", "Máy trong LAN", "peers")}
         ${iconButton("", "folder", "Thư mục làm việc", "files")}
+        <button type="button" class="icon-btn rail-todo" data-nav="todos" data-tip="Todo list" aria-label="Todo list">
+          ${icon("todo")}
+          <span id="todo-badge" class="badge count" hidden>0</span>
+        </button>
         <span class="spacer"></span>
         ${iconButton("", "gear", "Cài đặt", "settings")}
         ${iconButton("", "list", "Nhật ký", "logs")}
@@ -110,6 +125,18 @@ function boot(host: HTMLElement): void {
             <input id="manual-port" inputmode="numeric" value="3940" data-tip="Cổng" aria-label="Cổng" />
             ${iconButton("", "link", "Nối tới địa chỉ này", "", "", "submit")}
           </form>
+        </div>
+        <div class="panel-body" data-pane="todos" hidden>
+          <div class="todo-head">
+            <strong>Todo list</strong>
+            <span id="todo-count" class="hint">0 task</span>
+          </div>
+          <label class="todo-search">
+            <input id="todo-query" type="search" placeholder="Tìm theo tiêu đề task" aria-label="Tìm theo tiêu đề task" />
+          </label>
+          <p class="hint">Tạo task từ tin tổng hợp bằng nút + task.</p>
+          <div id="todo-list" class="todo-list"></div>
+          <p id="todo-empty" class="hint">Chưa có task.</p>
         </div>
         <div class="panel-body" data-pane="files" hidden>
           <section class="dir-block">
@@ -280,8 +307,24 @@ function boot(host: HTMLElement): void {
               </div>
             </div>
           </section>
+          <div id="select-bar" class="select-bar" hidden>
+            <span class="select-count"><strong id="select-num">0</strong> Đã chọn</span>
+            <div class="select-actions">
+              <button type="button" id="select-detail" class="pill-btn">${icon("layers")} Tổng hợp chi tiết nội dung</button>
+              <button type="button" id="select-brief" class="pill-btn">${icon("list")} Tóm tắt nội dung</button>
+            </div>
+            <input id="select-request" type="text" maxlength="500" placeholder="Yêu cầu thêm (vd: tổng hợp chi tiết thành 1 prompt để dùng ở client khác)" aria-label="Yêu cầu thêm khi tổng hợp" />
+            <button type="button" id="select-cancel" class="select-cancel">Hủy</button>
+          </div>
           <form id="composer" class="composer">
             <div id="mention-pop" class="mention-pop" hidden></div>
+            <div id="reply-chip" class="reply-chip" hidden>
+              <div class="reply-chip-main">
+                <strong id="reply-chip-name"></strong>
+                <span id="reply-chip-text"></span>
+              </div>
+              ${iconButton("reply-chip-clear", "x", "Bỏ trả lời")}
+            </div>
             <textarea id="draft" rows="3" placeholder="Nhắn cho agent. Gõ @ để gọi đúng máy…"></textarea>
             <div id="session-tools-pop" class="session-tools" hidden>
               <p class="session-id" id="session-id-label"></p>
@@ -363,14 +406,31 @@ function boot(host: HTMLElement): void {
         <article id="result-body" class="markdown"></article>
       </div>
     </div>
+    <div id="todo-pop" class="todo-pop" hidden>
+      <div class="todo-card" role="dialog" aria-modal="true" aria-labelledby="todo-pop-title">
+        <header>
+          <strong id="todo-pop-title">Thêm task todo</strong>
+          ${iconButton("todo-pop-close", "x", "Đóng")}
+        </header>
+        <label>Tên task
+          <input id="todo-pop-name" maxlength="120" placeholder="Ví dụ: Chốt prompt cho client" aria-label="Tên task" />
+        </label>
+        <p class="hint">Sau khi lưu, agent sẽ tóm tắt ngắn nội dung tin tổng hợp thành mô tả task.</p>
+        <div class="todo-pop-actions">
+          <button type="button" id="todo-pop-cancel">Hủy</button>
+          <button type="button" id="todo-pop-save" class="brief-go">Lưu task</button>
+        </div>
+      </div>
+    </div>
   `;
   buildAccessDialog(host);
 
-  const navIds = ["peers", "files", "settings", "logs"] as const;
+  const navIds = ["peers", "files", "todos", "settings", "logs"] as const;
   type NavId = (typeof navIds)[number];
   const navTitles: Record<NavId, string> = {
     peers: "Máy trong LAN",
     files: "Thư mục làm việc",
+    todos: "Todo list",
     settings: "Cài đặt",
     logs: "Nhật ký",
   };
@@ -438,6 +498,14 @@ function boot(host: HTMLElement): void {
   let mentionIndex = 0;
   let watchedKey = "";
   let logsKey = "";
+  let selectedIds = new Set<string>();
+  let replyTarget: ChatReplyRef | null = null;
+  let selectSession = "";
+  let todoDraft: { peerId: string; sessionId: string; lineId: string } | null = null;
+  let todoQuery = "";
+  let focusTodoId = "";
+  let resultPopMode: "brief" | "digest" | null = null;
+  let digestPopText = "";
 
   peersEl.addEventListener("click", (event) => {
     const nick = (event.target as HTMLElement).closest<HTMLElement>("[data-nick]");
@@ -449,12 +517,16 @@ function boot(host: HTMLElement): void {
     const row = (event.target as HTMLElement).closest<HTMLElement>("[data-peer]");
     if (!row?.dataset.peer) return;
     active = row.dataset.peer;
+    clearSelect();
+    clearReply();
     if (state) paint(state);
   });
   must<HTMLElement>("#groups").addEventListener("click", (event) => {
     const row = (event.target as HTMLElement).closest<HTMLElement>("[data-group]");
     if (!row?.dataset.group) return;
     active = row.dataset.group;
+    clearSelect();
+    clearReply();
     if (state) paint(state);
   });
   must<HTMLButtonElement>("#group-new").addEventListener("click", () => {
@@ -462,6 +534,8 @@ function boot(host: HTMLElement): void {
       const next = await window.lan.createGroup();
       const created = next.groups[next.groups.length - 1];
       if (created) active = groupKey(created.id);
+      clearSelect();
+      clearReply();
       paint(next);
     });
   });
@@ -1069,8 +1143,154 @@ function boot(host: HTMLElement): void {
     paintPeers(next);
     paintGroups(next);
     paintHistory(next);
+    todoIndex = next.todos ?? [];
     paintChat(next);
+    paintTodos(next);
     paintLogs(next.logs);
+  }
+
+  function paintTodos(next: AppState): void {
+    todoIndex = next.todos ?? [];
+    const todos = todoIndex;
+    const openCount = todos.filter((task) => task.status !== "done").length;
+    const badge = must<HTMLElement>("#todo-badge");
+    badge.hidden = openCount === 0;
+    badge.textContent = openCount > 99 ? "99+" : String(openCount);
+    const queryInput = must<HTMLInputElement>("#todo-query");
+    if (document.activeElement !== queryInput) queryInput.value = todoQuery;
+    const query = todoQuery.trim().toLowerCase();
+    const filtered = query
+      ? todos.filter((task) => task.title.toLowerCase().includes(query) || task.description.toLowerCase().includes(query))
+      : todos;
+    must<HTMLElement>("#todo-count").textContent = query
+      ? `${filtered.length}/${todos.length} task · ${openCount} còn mở`
+      : `${todos.length} task · ${openCount} còn mở`;
+    const list = must<HTMLElement>("#todo-list");
+    const empty = must<HTMLElement>("#todo-empty");
+    empty.hidden = filtered.length > 0;
+    empty.textContent = todos.length ? "Không thấy task khớp." : "Chưa có task.";
+    list.replaceChildren();
+    let focusRow: HTMLElement | null = null;
+    for (const task of filtered) {
+      const row = renderTodoRow(next, task);
+      if (task.id === focusTodoId) {
+        row.classList.add("focus");
+        focusRow = row;
+      }
+      list.append(row);
+    }
+    if (focusRow) {
+      focusRow.scrollIntoView({ block: "nearest" });
+      window.setTimeout(() => {
+        focusTodoId = "";
+      }, 2500);
+    }
+  }
+
+  function renderTodoRow(next: AppState, task: TodoTask): HTMLElement {
+    const row = document.createElement("article");
+    row.className = `todo-row status-${task.status}${task.pending ? " pending" : ""}`;
+    row.dataset.todoId = task.id;
+    const title = document.createElement("strong");
+    title.className = "todo-title";
+    title.textContent = task.title;
+    const status = document.createElement("div");
+    status.className = "todo-status";
+    for (const value of ["todo", "doing", "done"] as const) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `todo-status-btn${task.status === value ? " on" : ""}`;
+      button.dataset.todoStatus = value;
+      button.dataset.todoId = task.id;
+      button.textContent = value === "todo" ? "Todo" : value === "doing" ? "Đang làm" : "Xong";
+      status.append(button);
+    }
+    const desc = document.createElement("p");
+    desc.className = "todo-desc";
+    desc.textContent = task.description || "Chưa có mô tả.";
+    const meta = document.createElement("div");
+    meta.className = "todo-meta";
+    const session = next.sessions.find((item) => item.id === task.sessionId);
+    const peer = next.peers.find((item) => item.peerId === task.peerId);
+    const group = next.groups.find((item) => groupKey(item.id) === task.peerId);
+    meta.textContent = [group?.title || peer?.name || "Máy", session?.title || "Phiên"].filter(Boolean).join(" · ");
+    const actions = document.createElement("div");
+    actions.className = "todo-actions";
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "todo-action";
+    go.dataset.todoGo = task.id;
+    go.textContent = "Tới tin tổng hợp";
+    const rename = document.createElement("button");
+    rename.type = "button";
+    rename.className = "todo-action";
+    rename.dataset.todoRename = task.id;
+    rename.textContent = "Sửa tên";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "todo-action danger";
+    remove.dataset.todoDelete = task.id;
+    remove.textContent = "Xóa";
+    actions.append(go, rename, remove);
+    row.append(title, status, desc, meta, actions);
+    return row;
+  }
+
+  function openTodosForLine(lineId: string): void {
+    const linked = todoIndex.filter((task) => task.lineId === lineId);
+    if (!linked.length) {
+      flash("Chưa có task từ tin này.");
+      return;
+    }
+    todoQuery = linked[0].title;
+    focusTodoId = linked[0].id;
+    nav = "todos";
+    applyNav();
+    if (state) paintTodos(state);
+  }
+
+  function openTodoPop(peerId: string, sessionId: string, lineId: string, suggest = ""): void {
+    todoDraft = { peerId, sessionId, lineId };
+    const input = must<HTMLInputElement>("#todo-pop-name");
+    input.value = suggest;
+    must<HTMLElement>("#todo-pop").hidden = false;
+    input.focus();
+    input.select();
+  }
+
+  function closeTodoPop(): void {
+    todoDraft = null;
+    must<HTMLElement>("#todo-pop").hidden = true;
+    must<HTMLInputElement>("#todo-pop-name").value = "";
+  }
+
+  async function saveTodoPop(): Promise<void> {
+    if (!todoDraft) return;
+    const title = must<HTMLInputElement>("#todo-pop-name").value.trim();
+    if (!title) {
+      flash("Hãy nhập tên task.");
+      return;
+    }
+    const draft = todoDraft;
+    closeTodoPop();
+    nav = "todos";
+    applyNav();
+    await guard(async () => {
+      const next = await window.lan.createTodo(draft.peerId, draft.sessionId, draft.lineId, title);
+      paint(next);
+      flash("Đã thêm task");
+    });
+  }
+
+  async function jumpToTodo(task: TodoTask): Promise<void> {
+    active = task.peerId;
+    focusLine = task.lineId;
+    nav = "peers";
+    applyNav();
+    await guard(async () => {
+      const next = await window.lan.openSession(task.peerId, task.sessionId);
+      paint(next);
+    });
   }
 
   function paintLogs(lines: string[]): void {
@@ -1370,6 +1590,8 @@ function boot(host: HTMLElement): void {
     panel.hidden = !peer;
     if (!peer || !active) {
       paintSessionTools(next, "");
+      clearSelect();
+      clearReply();
       return;
     }
     const head = must<HTMLElement>(".chat-head");
@@ -1421,7 +1643,10 @@ function boot(host: HTMLElement): void {
     must<HTMLElement>("#chat-status").textContent = [providerLabel(peer.provider), where, peerCliNote(peer.clis), next.briefs[sessionId]?.coding ? "Coding" : "", sessionLinkNote(next, session), statusText(peer)]
       .filter(Boolean)
       .join(" · ");
-    paintMessages(messagesEl, lines, next.self.peerId, nearBottom(messagesEl), historyQuery);
+    if (selectSession && selectSession !== sessionId) clearSelect();
+    paintMessages(messagesEl, lines, next.self.peerId, nearBottom(messagesEl), historyQuery, selectedIds);
+    paintSelectBar();
+    paintReplyChip();
     if (focusLine) {
       const hit = messagesEl.querySelector<HTMLElement>(`[data-id="${cssEscape(focusLine)}"]`);
       focusLine = "";
@@ -1525,7 +1750,10 @@ function boot(host: HTMLElement): void {
     ]
       .filter(Boolean)
       .join(" · ");
-    paintMessages(messagesEl, lines, next.self.peerId, nearBottom(messagesEl), historyQuery);
+    if (selectSession && selectSession !== sessionId) clearSelect();
+    paintMessages(messagesEl, lines, next.self.peerId, nearBottom(messagesEl), historyQuery, selectedIds);
+    paintSelectBar();
+    paintReplyChip();
     if (focusLine) {
       const hit = messagesEl.querySelector<HTMLElement>(`[data-id="${cssEscape(focusLine)}"]`);
       focusLine = "";
@@ -1816,13 +2044,13 @@ function boot(host: HTMLElement): void {
       box.hidden = true;
       if (resultTextNode) resultTextNode.textContent = "";
       delete box.dataset.full;
-      resultPop.hidden = true;
+      if (resultPopMode === "brief") closeResult();
     } else {
       box.hidden = false;
       if (box.dataset.full !== result) {
         box.dataset.full = result;
         if (resultTextNode) resultTextNode.textContent = result;
-        if (!resultPop.hidden) paintResultBody(result);
+        if (!resultPop.hidden && resultPopMode === "brief") paintResultBody(result);
       }
     }
   }
@@ -1831,12 +2059,16 @@ function boot(host: HTMLElement): void {
     const full = must<HTMLElement>("#brief-result").dataset.full ?? "";
     if (!full) return;
     const title = must<HTMLElement>("#brief-summary").textContent?.trim() ?? "";
+    resultPopMode = "brief";
+    digestPopText = "";
     must<HTMLElement>("#result-title").textContent = title && title !== "Chưa đặt chủ đề" ? title : "Kết quả";
     paintResultBody(full);
     must<HTMLElement>("#result-pop").hidden = false;
   }
 
   function closeResult(): void {
+    resultPopMode = null;
+    digestPopText = "";
     must<HTMLElement>("#result-pop").hidden = true;
   }
 
@@ -2190,14 +2422,230 @@ function boot(host: HTMLElement): void {
     const file = attached;
     if (!text.trim() && !file) return;
     const peerId = active;
+    const replyId = replyTarget?.id;
     draft.value = "";
     attached = "";
     paintAttach();
+    clearReply();
     must<HTMLElement>("#mention-pop").hidden = true;
     must<HTMLElement>("#session-tools-pop").hidden = true;
     noteTyping(false);
-    await guard(() => window.lan.send(peerId, text, file || undefined));
+    await guard(() => window.lan.send(peerId, text, file || undefined, replyId));
   }
+
+  function clearSelect(): void {
+    selectedIds = new Set();
+    selectSession = "";
+    paintSelectBar();
+  }
+
+  function clearReply(): void {
+    replyTarget = null;
+    paintReplyChip();
+  }
+
+  function paintSelectBar(): void {
+    const bar = must<HTMLElement>("#select-bar");
+    const count = selectedIds.size;
+    bar.hidden = count === 0;
+    must<HTMLElement>("#select-num").textContent = String(count);
+    messagesEl.classList.toggle("selecting", count > 0);
+    for (const child of Array.from(messagesEl.children)) {
+      if (!(child instanceof HTMLElement)) continue;
+      const id = child.dataset.id || "";
+      child.classList.toggle("picked", Boolean(id && selectedIds.has(id)));
+    }
+  }
+
+  function paintReplyChip(): void {
+    const chip = must<HTMLElement>("#reply-chip");
+    if (!replyTarget) {
+      chip.hidden = true;
+      return;
+    }
+    chip.hidden = false;
+    must<HTMLElement>("#reply-chip-name").textContent = replyTarget.fromName;
+    must<HTMLElement>("#reply-chip-text").textContent = replyTarget.text;
+  }
+
+  function togglePick(lineId: string): void {
+    if (!state || !active) return;
+    const sessionId = state.openSession[active] || "";
+    if (!sessionId) return;
+    if (selectSession && selectSession !== sessionId) {
+      selectedIds = new Set();
+    }
+    selectSession = sessionId;
+    if (selectedIds.has(lineId)) selectedIds.delete(lineId);
+    else selectedIds.add(lineId);
+    if (!selectedIds.size) selectSession = "";
+    paintSelectBar();
+  }
+
+  function beginReply(line: ChatLine): void {
+    if (line.aside || line.kind === "system") return;
+    const text = (line.text || line.attachment?.name || "").replace(/\s+/g, " ").trim().slice(0, 280);
+    if (!text) return;
+    replyTarget = {
+      id: line.id,
+      fromName: line.kind === "agent" ? `${line.fromName} · agent` : line.fromName,
+      text,
+      kind: line.kind,
+    };
+    paintReplyChip();
+    draft.focus();
+  }
+
+  function openDigest(line: ChatLine): void {
+    resultPopMode = "digest";
+    digestPopText = line.text || "";
+    const title = line.digest?.title || "Bản tổng hợp";
+    must<HTMLElement>("#result-title").textContent = title;
+    paintResultBody(digestPopText);
+    must<HTMLElement>("#result-pop").hidden = false;
+  }
+
+  async function runSelection(mode: "detail" | "brief"): Promise<void> {
+    if (!active || !state || !selectedIds.size) return;
+    const peerId = active;
+    const sessionId = selectSession || state.openSession[peerId] || "";
+    if (!sessionId) return;
+    const ids = [...selectedIds];
+    const request = must<HTMLInputElement>("#select-request").value.trim();
+    clearSelect();
+    must<HTMLInputElement>("#select-request").value = "";
+    await guard(() => window.lan.summarizeSelection(peerId, sessionId, ids, mode, request || undefined));
+  }
+
+  must<HTMLButtonElement>("#select-cancel").addEventListener("click", () => {
+    clearSelect();
+    must<HTMLInputElement>("#select-request").value = "";
+  });
+  must<HTMLButtonElement>("#select-detail").addEventListener("click", () => {
+    void runSelection("detail");
+  });
+  must<HTMLButtonElement>("#select-brief").addEventListener("click", () => {
+    void runSelection("brief");
+  });
+  must<HTMLButtonElement>("#reply-chip-clear").addEventListener("click", () => clearReply());
+
+  messagesEl.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const pick = target.closest<HTMLElement>("[data-pick]");
+    if (pick?.dataset.pick) {
+      event.preventDefault();
+      togglePick(pick.dataset.pick);
+      return;
+    }
+    const reply = target.closest<HTMLElement>("[data-reply]");
+    if (reply?.dataset.reply && state && active) {
+      event.preventDefault();
+      const sessionId = state.openSession[active] || "";
+      const line = (state.transcripts[sessionId] ?? []).find((item) => item.id === reply.dataset.reply);
+      if (line) beginReply(line);
+      return;
+    }
+    const copy = target.closest<HTMLElement>("[data-digest-copy]");
+    if (copy?.dataset.digestCopy && state && active) {
+      event.preventDefault();
+      const sessionId = state.openSession[active] || "";
+      const line = (state.transcripts[sessionId] ?? []).find((item) => item.id === copy.dataset.digestCopy);
+      if (!line?.text.trim()) return;
+      void navigator.clipboard.writeText(line.text).then(
+        () => flash("Đã chép prompt"),
+        () => flash("Không chép được"),
+      );
+      return;
+    }
+    const expand = target.closest<HTMLElement>("[data-digest-expand]");
+    if (expand?.dataset.digestExpand && state && active) {
+      event.preventDefault();
+      const sessionId = state.openSession[active] || "";
+      const line = (state.transcripts[sessionId] ?? []).find((item) => item.id === expand.dataset.digestExpand);
+      if (line) openDigest(line);
+      return;
+    }
+    const addTodo = target.closest<HTMLElement>("[data-digest-todo]");
+    if (addTodo?.dataset.digestTodo && state && active) {
+      event.preventDefault();
+      const sessionId = state.openSession[active] || "";
+      const line = (state.transcripts[sessionId] ?? []).find((item) => item.id === addTodo.dataset.digestTodo);
+      if (!line || line.pending || !(line.aside || line.digest)) {
+        flash("Đợi tin tổng hợp xong rồi mới tạo task.");
+        return;
+      }
+      openTodoPop(active, sessionId, line.id, line.digest?.title || "");
+      return;
+    }
+    const linked = target.closest<HTMLElement>("[data-digest-linked]");
+    if (linked?.dataset.digestLinked) {
+      event.preventDefault();
+      openTodosForLine(linked.dataset.digestLinked);
+    }
+  });
+
+  must<HTMLInputElement>("#todo-query").addEventListener("input", (event) => {
+    todoQuery = (event.target as HTMLInputElement).value;
+    focusTodoId = "";
+    if (state) paintTodos(state);
+  });
+
+  must<HTMLButtonElement>("#todo-pop-close").addEventListener("click", () => closeTodoPop());
+  must<HTMLButtonElement>("#todo-pop-cancel").addEventListener("click", () => closeTodoPop());
+  must<HTMLButtonElement>("#todo-pop-save").addEventListener("click", () => {
+    void saveTodoPop();
+  });
+  must<HTMLInputElement>("#todo-pop-name").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void saveTodoPop();
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeTodoPop();
+    }
+  });
+  must<HTMLElement>("#todo-pop").addEventListener("click", (event) => {
+    if (event.target === must<HTMLElement>("#todo-pop")) closeTodoPop();
+  });
+  must<HTMLElement>("#todo-list").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const statusBtn = target.closest<HTMLButtonElement>("[data-todo-status]");
+    if (statusBtn?.dataset.todoId && statusBtn.dataset.todoStatus) {
+      const status = statusBtn.dataset.todoStatus as TodoStatus;
+      void guard(async () => {
+        const next = await window.lan.updateTodo(statusBtn.dataset.todoId || "", { status });
+        paint(next);
+      });
+      return;
+    }
+    const go = target.closest<HTMLButtonElement>("[data-todo-go]");
+    if (go?.dataset.todoGo && state) {
+      const task = state.todos.find((item) => item.id === go.dataset.todoGo);
+      if (task) void jumpToTodo(task);
+      return;
+    }
+    const rename = target.closest<HTMLButtonElement>("[data-todo-rename]");
+    if (rename?.dataset.todoRename && state) {
+      const task = state.todos.find((item) => item.id === rename.dataset.todoRename);
+      if (!task) return;
+      const title = window.prompt("Tên task", task.title);
+      if (title === null) return;
+      void guard(async () => {
+        const next = await window.lan.updateTodo(task.id, { title });
+        paint(next);
+      });
+      return;
+    }
+    const remove = target.closest<HTMLButtonElement>("[data-todo-delete]");
+    if (remove?.dataset.todoDelete) {
+      if (!window.confirm("Xóa task này?")) return;
+      void guard(async () => {
+        const next = await window.lan.deleteTodo(remove.dataset.todoDelete || "");
+        paint(next);
+      });
+    }
+  });
 
   async function guard(action: () => Promise<unknown>): Promise<void> {
     try {
@@ -2356,7 +2804,7 @@ function boot(host: HTMLElement): void {
     if (!state) return;
     paintHistory(state);
     const sessionId = active ? state.openSession[active] : "";
-    if (sessionId) paintMessages(messagesEl, state.transcripts[sessionId] ?? [], state.self.peerId, false, historyQuery);
+    if (sessionId) paintMessages(messagesEl, state.transcripts[sessionId] ?? [], state.self.peerId, false, historyQuery, selectedIds);
   });
   must<HTMLInputElement>("#session-title").addEventListener("keydown", (event) => {
     if (event.key !== "Enter") return;
@@ -2446,6 +2894,8 @@ function boot(host: HTMLElement): void {
     const sessionId = open.dataset.session;
     active = peerId;
     focusLine = open.dataset.line || "";
+    clearSelect();
+    clearReply();
     void guard(async () => {
       const next = await window.lan.openSession(peerId, sessionId);
       paint(next);
@@ -2454,6 +2904,8 @@ function boot(host: HTMLElement): void {
   must<HTMLButtonElement>("#new-session").addEventListener("click", () => {
     const peerId = active;
     if (!peerId) return;
+    clearSelect();
+    clearReply();
     void guard(async () => {
       const next = await window.lan.createSession(peerId);
       paint(next);
@@ -2628,7 +3080,7 @@ function unreadMark(count: number): HTMLElement | string {
   return mark;
 }
 
-function paintMessages(host: HTMLElement, lines: ChatLine[], selfId: string, stick: boolean, query = ""): void {
+function paintMessages(host: HTMLElement, lines: ChatLine[], selfId: string, stick: boolean, query = "", selected = new Set<string>()): void {
   const ids = new Set(lines.map((line) => line.id));
   for (const child of Array.from(host.children)) {
     if (!(child instanceof HTMLElement)) continue;
@@ -2652,14 +3104,17 @@ function paintMessages(host: HTMLElement, lines: ChatLine[], selfId: string, sti
     const line = lines[index];
     let article = byId.get(line.id) ?? null;
     const text = line.text || (line.pending ? "…" : "");
+    const digest = Boolean(line.aside || line.digest);
     if (!article) {
       article = renderLine(line, selfId);
       article.dataset.id = line.id;
       changed = true;
+    } else if (digest) {
+      syncDigest(article, line);
     } else {
       const body = line.kind === "agent"
-        ? article.querySelector<HTMLElement>(":scope > .preview .md-body")
-        : article.querySelector<HTMLElement>(":scope > p:not(.attach-note)");
+        ? article.querySelector<HTMLElement>(".line-bubble .md-body")
+        : article.querySelector<HTMLElement>(".line-body");
       if (line.kind === "agent" && body) {
         const shown = text === "…" ? text : shownMentionText(text);
         const key = `${text}\n${nickSignature()}\n${shown}`;
@@ -2679,7 +3134,8 @@ function paintMessages(host: HTMLElement, lines: ChatLine[], selfId: string, sti
       body?.classList.toggle("pending", line.pending);
       article.classList.toggle("hit", Boolean(query.trim()) && line.text.toLowerCase().includes(query.trim().toLowerCase()));
     }
-    article.classList.toggle("continued", continuesSender(lines[index - 1], line));
+    article.classList.toggle("picked", selected.has(line.id));
+    article.classList.toggle("continued", !digest && continuesSender(lines[index - 1], line));
     syncCodingLog(article, line);
     const anchor: ChildNode | null = previous ? previous.nextSibling : host.firstChild;
     if (article !== anchor) host.insertBefore(article, anchor);
@@ -2693,10 +3149,64 @@ function paintMessages(host: HTMLElement, lines: ChatLine[], selfId: string, sti
 }
 
 function continuesSender(previous: ChatLine | undefined, line: ChatLine): boolean {
-  if (!previous || previous.kind === "system" || line.kind === "system") return false;
+  if (!previous || previous.kind === "system" || line.kind === "system" || previous.aside || line.aside) return false;
   if (previous.fromPeerId !== line.fromPeerId || previous.kind !== line.kind) return false;
   const gap = line.createdAt - previous.createdAt;
   return gap >= 0 && gap <= 60_000;
+}
+
+function syncDigest(article: HTMLElement, line: ChatLine): void {
+  const title = line.digest?.title || (line.aside ? "Bản tóm tắt" : "Bản tổng hợp");
+  const head = article.querySelector<HTMLElement>(":scope > .digest-title");
+  if (head && head.textContent !== title) head.textContent = title;
+  const who = article.querySelector<HTMLElement>(":scope > .digest-meta .digest-who");
+  if (who) who.textContent = line.digest?.byName || line.fromName;
+  const time = article.querySelector<HTMLTimeElement>(":scope > .digest-meta time");
+  if (time) {
+    time.dateTime = new Date(line.createdAt).toISOString();
+    time.textContent = new Date(line.createdAt).toLocaleString("vi-VN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      day: "2-digit",
+      month: "2-digit",
+    });
+  }
+  const body = article.querySelector<HTMLElement>(":scope > .digest-body .md-body");
+  const text = line.text || (line.pending ? "…" : "");
+  if (body) {
+    const shown = text === "…" ? text : text;
+    if (body.dataset.source !== text) {
+      body.dataset.source = text;
+      body.innerHTML = text === "…" ? "…" : agentHtml(shown);
+    }
+    body.classList.toggle("pending", line.pending);
+  }
+  const addTodo = article.querySelector<HTMLButtonElement>(":scope > .digest-tools [data-digest-todo]");
+  if (addTodo) addTodo.disabled = line.pending || !line.text.trim();
+  syncDigestTodoLink(article, line);
+}
+
+function syncDigestTodoLink(article: HTMLElement, line: ChatLine): void {
+  const tools = article.querySelector<HTMLElement>(":scope > .digest-tools");
+  if (!tools) return;
+  const linked = todoIndex.filter((task) => task.lineId === line.id);
+  let button = tools.querySelector<HTMLButtonElement>("[data-digest-linked]");
+  if (!linked.length) {
+    button?.remove();
+    return;
+  }
+  const tip = linked.length === 1 ? `Đã tạo task: ${linked[0].title}` : `Đã tạo ${linked.length} task`;
+  if (!button) {
+    button = document.createElement("button");
+    button.type = "button";
+    button.className = "icon-btn digest-linked";
+    button.dataset.digestLinked = line.id;
+    button.innerHTML = icon("todo");
+    tools.append(button);
+  }
+  button.dataset.digestLinked = line.id;
+  button.dataset.tip = tip;
+  button.setAttribute("aria-label", tip);
 }
 
 function syncCodingLog(article: HTMLElement, line: ChatLine): void {
@@ -2725,6 +3235,7 @@ function syncCodingLog(article: HTMLElement, line: ChatLine): void {
 }
 
 function renderLine(line: ChatLine, selfId: string): HTMLElement {
+  if (line.aside || line.digest) return renderDigestLine(line);
   const article = document.createElement("article");
   const mine = line.fromPeerId === selfId && line.kind !== "system";
   article.className = `line ${line.kind}${mine ? " mine" : ""}`;
@@ -2739,6 +3250,11 @@ function renderLine(line: ChatLine, selfId: string): HTMLElement {
     meta.append(who, time);
     article.append(meta);
   }
+  const main = document.createElement("div");
+  main.className = "line-main";
+  const bubble = document.createElement("div");
+  bubble.className = "line-bubble";
+  if (line.replyTo) bubble.append(renderQuote(line.replyTo));
   if (line.kind === "agent") {
     const box = document.createElement("div");
     box.className = "preview preview-markdown agent-md";
@@ -2750,15 +3266,19 @@ function renderLine(line: ChatLine, selfId: string): HTMLElement {
     body.innerHTML = agentHtml(shown);
     if (line.pending) body.classList.add("pending");
     box.append(body);
-    article.append(box);
+    bubble.append(box);
   } else {
     const body = document.createElement("p");
+    body.className = "line-body";
     const marked = plainHtml(line);
     body.dataset.source = marked.key;
     body.innerHTML = marked.html;
     if (line.pending) body.classList.add("pending");
-    article.append(body);
+    bubble.append(body);
   }
+  main.append(bubble);
+  if (line.kind !== "system") main.append(renderLineTools(line));
+  article.append(main);
   if (line.attachment) {
     const note = document.createElement("p");
     note.className = "attach-note";
@@ -2768,6 +3288,103 @@ function renderLine(line: ChatLine, selfId: string): HTMLElement {
   const attached = attachment(line);
   if (attached) article.append(renderPreview(attached));
   return article;
+}
+
+function renderDigestLine(line: ChatLine): HTMLElement {
+  const article = document.createElement("article");
+  article.className = "line digest";
+  const title = document.createElement("strong");
+  title.className = "digest-title";
+  title.textContent = line.digest?.title || "Bản tóm tắt";
+  const meta = document.createElement("div");
+  meta.className = "digest-meta";
+  const who = document.createElement("span");
+  who.className = "digest-who";
+  who.textContent = line.digest?.byName || line.fromName;
+  const time = document.createElement("time");
+  time.dateTime = new Date(line.createdAt).toISOString();
+  time.textContent = new Date(line.createdAt).toLocaleString("vi-VN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    day: "2-digit",
+    month: "2-digit",
+  });
+  meta.append(who, time);
+  if (line.digest?.request) {
+    const ask = document.createElement("span");
+    ask.className = "digest-request";
+    ask.textContent = line.digest.request;
+    meta.append(ask);
+  }
+  const box = document.createElement("div");
+  box.className = "digest-body preview preview-markdown agent-md";
+  const body = document.createElement("article");
+  body.className = "markdown md-body";
+  const text = line.text || (line.pending ? "…" : "");
+  body.dataset.source = text;
+  body.innerHTML = text === "…" ? "…" : agentHtml(text);
+  if (line.pending) body.classList.add("pending");
+  box.append(body);
+  const tools = document.createElement("div");
+  tools.className = "digest-tools";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "icon-btn";
+  copy.dataset.digestCopy = line.id;
+  copy.dataset.tip = "Chép prompt";
+  copy.setAttribute("aria-label", "Chép prompt");
+  copy.innerHTML = icon("copy");
+  const expand = document.createElement("button");
+  expand.type = "button";
+  expand.className = "icon-btn";
+  expand.dataset.digestExpand = line.id;
+  expand.dataset.tip = "Mở rộng";
+  expand.setAttribute("aria-label", "Mở rộng");
+  expand.innerHTML = icon("expand");
+  const addTodo = document.createElement("button");
+  addTodo.type = "button";
+  addTodo.className = "icon-btn digest-todo";
+  addTodo.dataset.digestTodo = line.id;
+  addTodo.dataset.tip = "Thêm task todo";
+  addTodo.setAttribute("aria-label", "Thêm task todo");
+  addTodo.disabled = line.pending || !line.text.trim();
+  addTodo.innerHTML = `${icon("plus")}<span>task</span>`;
+  tools.append(copy, expand, addTodo);
+  article.append(title, meta, box, tools);
+  syncDigestTodoLink(article, line);
+  return article;
+}
+
+function renderQuote(reply: ChatReplyRef): HTMLElement {
+  const quote = document.createElement("div");
+  quote.className = "quote";
+  const name = document.createElement("strong");
+  name.textContent = reply.fromName;
+  const text = document.createElement("p");
+  text.textContent = reply.text;
+  quote.append(name, text);
+  return quote;
+}
+
+function renderLineTools(line: ChatLine): HTMLElement {
+  const tools = document.createElement("div");
+  tools.className = "line-tools";
+  const reply = document.createElement("button");
+  reply.type = "button";
+  reply.className = "line-tool";
+  reply.dataset.reply = line.id;
+  reply.dataset.tip = "Trả lời";
+  reply.setAttribute("aria-label", "Trả lời");
+  reply.innerHTML = icon("reply");
+  const pick = document.createElement("button");
+  pick.type = "button";
+  pick.className = "line-tool line-pick";
+  pick.dataset.pick = line.id;
+  pick.dataset.tip = "Chọn để tổng hợp";
+  pick.setAttribute("aria-label", "Chọn để tổng hợp");
+  pick.innerHTML = icon("check");
+  tools.append(reply, pick);
+  return tools;
 }
 
 function plainHtml(line: ChatLine): { key: string; html: string } {
@@ -3142,6 +3759,8 @@ function iconSprite(): string {
     item("trash", `<path d="M5 7.5h14"/><path d="M9.2 7.4V5.6h5.6v1.8"/><path d="M7.4 7.5l.6 11.2h8l.6-11.2"/>`),
     item("info", `<circle cx="12" cy="12" r="8"/><path d="M12 11.2v5"/><path d="M12 8h.01"/>`),
     item("more", `<circle cx="6" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.15" fill="currentColor" stroke="none"/>`),
+    item("reply", `<path fill="currentColor" stroke="none" d="M5.6 16.8h3.4L11.2 11V6.6H5.6V11h3.3zm8.2 0h3.4L19.4 11V6.6h-5.6V11h3.3z"/>`),
+    item("todo", `<rect x="5" y="4.5" width="14" height="15" rx="2"/><path d="M8 9h8M8 12.5h8M8 16h5"/><path d="M8.2 9.1l1.2 1.2 2.2-2.4"/>`),
   ].join("")}</svg>`;
 }
 
