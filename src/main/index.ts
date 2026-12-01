@@ -425,6 +425,23 @@ if (!gotLock) {
         const ids = Array.isArray(lineIds) ? lineIds.map((id) => String(id ?? "")) : [];
         return core.summarizeSelection(String(peerId), String(sessionId), ids, kind, request ? String(request) : undefined);
       });
+      expose(IPC.createTodo, (_event, peerId: string, sessionId: string, lineId: string, title: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.createTodo(String(peerId), String(sessionId), String(lineId), String(title ?? ""));
+      });
+      expose(IPC.updateTodo, (_event, id: string, patch: { title?: string; status?: string; description?: string }) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        const status = patch?.status === "doing" || patch?.status === "done" || patch?.status === "todo" ? patch.status : undefined;
+        return core.updateTodo(String(id), {
+          title: typeof patch?.title === "string" ? patch.title : undefined,
+          status,
+          description: typeof patch?.description === "string" ? patch.description : undefined,
+        });
+      });
+      expose(IPC.deleteTodo, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.deleteTodo(String(id));
+      });
       expose(IPC.endAgentSession, (_event, peerId: string) => {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.endAgentSession(String(peerId));

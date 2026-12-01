@@ -39,7 +39,7 @@ export type ReplyInput = {
   together?: string;
   replyTo?: { name: string; boss: boolean; called?: string[] };
   focusReply?: { fromName: string; text: string };
-  summary?: { title: string; sessionId: string; mode?: "detail" | "brief"; request?: string };
+  summary?: { title: string; sessionId: string; mode?: "detail" | "brief" | "todo"; request?: string };
   resume?: boolean;
   sessionId?: string;
   sessionTitle?: string;
@@ -477,8 +477,21 @@ function conversationPrompt(input: ReplyInput): string {
 
 function summaryPrompt(input: ReplyInput): string {
   const meta = input.summary;
-  const mode = meta?.mode === "detail" ? "detail" : "brief";
+  const mode = meta?.mode === "detail" ? "detail" : meta?.mode === "todo" ? "todo" : "brief";
   const request = meta?.request?.trim() || "";
+  if (mode === "todo") {
+    return [
+      "Bạn là agent của máy này. Hãy viết mô tả ngắn cho một task todo từ nội dung tổng hợp bên dưới.",
+      "Chỉ viết 1–3 câu tiếng Việt. Không Markdown, không tiêu đề, không bullet, không chạy lệnh.",
+      meta?.title ? `Tên task: ${meta.title}` : "",
+      request ? `Yêu cầu thêm: ${request}` : "",
+      "",
+      "Nguồn:",
+      input.history.map((turn) => turn.text).join("\n"),
+    ]
+      .filter((part) => part !== "")
+      .join("\n");
+  }
   const detailGuide = [
     "Bạn là agent của máy này. Hãy tổng hợp chi tiết các tin nhắn đã chọn thành Markdown.",
     "Chỉ viết Markdown. Không chạy lệnh, không sửa file, không gọi tool.",
@@ -1074,6 +1087,10 @@ function echoSummary(input: ReplyInput): string {
   const bullets = rows.map((row) => `- ${row}`).join("\n");
   const title = input.summary?.title || "Phiên";
   const id = input.summary?.sessionId || "";
+  if (input.summary?.mode === "todo") {
+    const tip = rows[0] || title;
+    return `Task "${title}": ${tip.replace(/^[-*]\s*/, "").slice(0, 220)}`;
+  }
   const mode = input.summary?.mode === "detail" ? "Tổng hợp chi tiết" : "Tóm tắt";
   const request = input.summary?.request?.trim();
   const heading = input.summary?.mode ? `## ${mode}: ${title}` : `## Tóm tắt phiên ${title}`;

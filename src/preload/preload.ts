@@ -35,6 +35,10 @@ const api: LanApi = {
   summarizeSession: (peerId, sessionId) => ipcRenderer.invoke(IPC.summarizeSession, peerId, sessionId) as Promise<void>,
   summarizeSelection: (peerId, sessionId, lineIds, mode, request) =>
     ipcRenderer.invoke(IPC.summarizeSelection, peerId, sessionId, lineIds, mode, request) as Promise<void>,
+  createTodo: (peerId, sessionId, lineId, title) =>
+    ipcRenderer.invoke(IPC.createTodo, peerId, sessionId, lineId, title) as Promise<AppState>,
+  updateTodo: (id, patch) => ipcRenderer.invoke(IPC.updateTodo, id, patch) as Promise<AppState>,
+  deleteTodo: (id) => ipcRenderer.invoke(IPC.deleteTodo, id) as Promise<AppState>,
   endAgentSession: (peerId) => ipcRenderer.invoke(IPC.endAgentSession, peerId) as Promise<AppState>,
   stop: (peerId: string) => ipcRenderer.invoke(IPC.stop, peerId) as Promise<void>,
   pickCwd: () => ipcRenderer.invoke(IPC.pickCwd) as Promise<string | null>,

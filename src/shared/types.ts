@@ -59,6 +59,9 @@ export const IPC = {
   deleteSession: "lan:delete-session",
   summarizeSession: "lan:summarize-session",
   summarizeSelection: "lan:summarize-selection",
+  createTodo: "lan:create-todo",
+  updateTodo: "lan:update-todo",
+  deleteTodo: "lan:delete-todo",
   endAgentSession: "lan:end-agent-session",
   codingLive: "lan:coding-live",
   codingView: "lan:coding-view",
@@ -172,6 +175,21 @@ export type ChatDigest = {
   request?: string;
 };
 
+export type TodoStatus = "todo" | "doing" | "done";
+
+export type TodoTask = {
+  id: string;
+  title: string;
+  description: string;
+  status: TodoStatus;
+  createdAt: number;
+  updatedAt: number;
+  peerId: string;
+  sessionId: string;
+  lineId: string;
+  pending?: boolean;
+};
+
 export type ChatLine = {
   id: string;
   fromPeerId: string;
@@ -210,6 +228,7 @@ export type AppState = {
   queues: Record<string, QueuedTopic[]>;
   groups: GroupRoom[];
   nicknames: Record<string, string>;
+  todos: TodoTask[];
   logs: string[];
 };
 
@@ -330,6 +349,9 @@ export type LanApi = {
     mode: "detail" | "brief",
     request?: string,
   ) => Promise<void>;
+  createTodo: (peerId: string, sessionId: string, lineId: string, title: string) => Promise<AppState>;
+  updateTodo: (id: string, patch: { title?: string; status?: TodoStatus; description?: string }) => Promise<AppState>;
+  deleteTodo: (id: string) => Promise<AppState>;
   endAgentSession: (peerId: string) => Promise<AppState>;
   stop: (peerId: string) => Promise<void>;
   pickCwd: () => Promise<string | null>;

@@ -70,6 +70,8 @@ import type {
   PeerView,
   ProviderId,
   Settings,
+  TodoStatus,
+  TodoTask,
   WireBrief,
   WireChat,
   WireDelta,
@@ -329,6 +331,7 @@ export class AppCore {
         members: room.members.map((member) => this.memberRecord(member)),
       })),
       nicknames: { ...this.store.nicknames },
+      todos: this.store.todos.map((task) => ({ ...task })),
       logs: [...this.logs],
     };
   }
@@ -2693,6 +2696,102 @@ export class AppCore {
     });
   }
 
+  async createTodo(peerId: string, sessionId: string, lineId: string, title: string): Promise<AppState> {
+    const cleanTitle = String(title ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+    if (!cleanTitle) throw new Error("Hãy nhập tên task.");
+    const session = this.sessionRecord(sessionId);
+    if (!session || session.peerId !== peerId) throw new Error("Không thấy phiên của tin tổng hợp.");
+    const line = this.findLine(sessionId, lineId);
+    if (!line || !(line.aside || line.digest)) throw new Error("Chỉ tạo task từ tin tổng hợp.");
+    const source = line.text.trim();
+    if (!source || line.pending) throw new Error("Đợi tin tổng hợp xong rồi mới tạo task.");
+    const now = Date.now();
+    const task: TodoTask = {
+      id: randomUUID(),
+      title: cleanTitle,
+      description: "Đang tạo mô tả…",
+      status: "todo",
+      createdAt: now,
+      updatedAt: now,
+      peerId,
+      sessionId,
+      lineId,
+      pending: true,
+    };
+    this.store.todos.unshift(task);
+    this.scheduleSave();
+    this.pushNow();
+    const key = `todo:${task.id}`;
+    const controller = new AbortController();
+    this.aborts.set(key, controller);
+    try {
+      const settings = this.store.settings;
+      const result = await this.agents.reply({
+        peerId: key,
+        selfName: settings.name,
+        peerName: cleanTitle,
+        history: [{ role: "user", text: source.slice(0, 8000), speaker: "Nguồn" }],
+        signal: controller.signal,
+        summary: { title: cleanTitle, sessionId, mode: "todo" },
+        resume: false,
+        workDir: settings.workDir,
+        confine: settings.confineWorkDir,
+        access: [],
+        onDelta: () => undefined,
+      });
+      const found = this.store.todos.find((item) => item.id === task.id);
+      if (found) {
+        found.description = cleanTodoDesc(result.text) || "Chưa có mô tả.";
+        found.pending = false;
+        found.updatedAt = Date.now();
+      }
+      this.scheduleSave();
+      this.pushNow();
+    } catch (err) {
+      const found = this.store.todos.find((item) => item.id === task.id);
+      if (found) {
+        found.pending = false;
+        found.description = err instanceof Error ? err.message : "Không tạo được mô tả.";
+        found.updatedAt = Date.now();
+      }
+      this.scheduleSave();
+      this.pushNow();
+    } finally {
+      if (this.aborts.get(key) === controller) this.aborts.delete(key);
+      void this.agents.drop(key);
+    }
+    return this.snapshot();
+  }
+
+  updateTodo(id: string, patch: { title?: string; status?: TodoStatus; description?: string }): AppState {
+    const task = this.store.todos.find((item) => item.id === String(id ?? "").trim());
+    if (!task) throw new Error("Không thấy task.");
+    if (typeof patch.title === "string") {
+      const title = patch.title.replace(/\s+/g, " ").trim().slice(0, 120);
+      if (!title) throw new Error("Tên task không được trống.");
+      task.title = title;
+    }
+    if (patch.status === "todo" || patch.status === "doing" || patch.status === "done") task.status = patch.status;
+    if (typeof patch.description === "string") task.description = patch.description.trim().slice(0, 2000);
+    task.updatedAt = Date.now();
+    this.scheduleSave();
+    this.pushNow();
+    return this.snapshot();
+  }
+
+  deleteTodo(id: string): AppState {
+    const clean = String(id ?? "").trim();
+    const before = this.store.todos.length;
+    this.store.todos = this.store.todos.filter((item) => item.id !== clean);
+    if (this.store.todos.length === before) throw new Error("Không thấy task.");
+    const key = `todo:${clean}`;
+    this.aborts.get(key)?.abort();
+    void this.agents.drop(key);
+    this.scheduleSave();
+    this.pushNow();
+    return this.snapshot();
+  }
+
   async summarizeSelection(
     viewPeerId: string,
     sessionId: string,
@@ -5035,6 +5134,15 @@ function withDigestTitle(text: string, title: string): string {
   if (!heading) return clean;
   if (/^#\s+/m.test(clean)) return clean;
   return `## ${heading}\n\n${clean || "Không có nội dung."}`;
+}
+
+function cleanTodoDesc(text: string): string {
+  return text
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^[-*]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 2000);
 }
 
 function clipLog(text: string, max: number): string {
