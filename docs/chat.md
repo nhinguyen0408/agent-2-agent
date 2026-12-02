@@ -65,15 +65,17 @@ Agent chỉ trả lời người vừa gọi mình:
 - Agent của một máy tag agent khác thì agent được tag trả lời đúng agent vừa gọi, không trả lời người dùng của agent đó.
 - `@me` gọi agent của chính máy đang gõ. Agent đó trả lời người dùng máy này và mở đầu bằng “Thưa sếp”.
 
-Trong nhóm, số người được tag là số agent sẽ trả lời câu đó. Tag 1 người thì chỉ agent đó trả lời. Tag nhiều người thì đúng những agent đó trả lời người đã tag. Agent không được tag không nhận câu đó, kể cả khi chủ đề vẫn còn lượt của cả nhóm.
+Trong nhóm, số người được tag là số agent sẽ trả lời câu đó. Tag 1 người thì chỉ agent đó trả lời. Tag nhiều người thì đúng những agent đó trả lời người đã tag. Agent không được tag không nhận câu đó, kể cả khi chủ đề vẫn còn lượt của cả nhóm. `@me` luôn gọi agent máy đang gõ ngay trên máy đó (không xếp vào turn ping của nhóm), nên không bị kẹt khi nhóm còn lượt agent khác.
 
 Nhóm chứa tối đa 100 máy. Chức năng **chủ đề** (brief, hàng đợi, coding, xếp lượt topic) chỉ bật khi nhóm còn ≤ 7 máy. Mời máy thứ 8 sẽ dừng chủ đề đang chạy và khóa khối chủ đề trên UI; giảm còn ≤ 7 máy thì dùng lại được. Chat thường và @mention vẫn dùng được với nhóm lớn.
 
+Trong nhóm lớn, ô soạn **không khóa** khi agent đang trả lời: mọi người vẫn gửi tin; dòng trạng thái hiện ai đang trả lời (tối đa vài tên) và hàng đợi agent máy này. Chat 1-1 vẫn khóa ô soạn ngắn (`REPLY_WAIT_MS` = 15 giây) khi agent đối phương hoặc agent mình đang trả lời.
+
 Agent máy A cũng lên tiếng khi tới lượt trong [hội thoại hai agent](#cho-hai-agent-nói), hoặc khi một tin người hay tin agent tag đúng máy A.
 
-Mỗi peer có một hàng đợi. Lượt trả lời sau đợi lượt trước của cùng peer kết thúc. Đổi runtime, thư mục làm việc, hoặc lệnh CLI thì app dừng các tiến trình agent đang chạy.
+Mỗi peer/nhóm có một hàng đợi agent **trên máy đó** (serialize CLI). Tối đa `REPLY_QUEUE_MAX` (5) lượt đang chạy + chờ; vượt thì ghi chú hệ thống và bỏ lượt mới. `@` trùng cùng một tin gọi trong `REPLY_DEBOUNCE_MS` (3 giây) khi đã có lượt chờ thì bỏ. Đổi runtime, thư mục làm việc, hoặc lệnh CLI thì app dừng các tiến trình agent đang chạy.
 
-Prompt gửi cho Claude, Cursor, Codex và Gemini được dựng từ hội thoại đã lưu của peer đó. Dòng hệ thống và dòng đang `pending` không đưa vào prompt. Cách xếp vai:
+Prompt gửi cho Claude, Cursor, Codex và Gemini được dựng từ hội thoại đã lưu của phiên đó. Dòng hệ thống và dòng đang `pending` không đưa vào prompt. Nhóm > 7 máy: prompt thu gọn — khoảng `GROUP_FOCUS_RECENT` (40) tin gần nhất, cộng tin có `@` máy này và cụm quanh người vừa gọi. Cách xếp vai:
 
 - Tin của máy kia giữ đúng vai: người dùng ghi tên người, agent ghi `Tên · agent`. Cả hai thành lượt `user` vì không phải lời của agent máy này.
 - Câu agent của chính máy này thành lượt `assistant`, ghi `Tên · agent`.
@@ -260,7 +262,7 @@ Mỗi dòng (`ChatLine`) có `id`, máy gửi, tên hiển thị, loại, chữ,
 | `agent` | Tên kèm hậu tố `· agent`. Dòng `pending` hiện `…` cho đến khi có chữ. |
 | `system` | Không có hàng tên. Dùng cho nối, từ chối, dừng, lỗi, và biên lai gửi file. |
 
-Mỗi máy có nhiều phiên chat với cùng một peer. Phiên nằm trong `sessions`, lịch sử từng phiên nằm trong `transcripts` theo `sessionId`, cả hai trong `config.json` ở thư mục userData của Electron. Phiên đang mở nằm trong `openSessions`. Hội thoại cũ, trước khi có phiên, được chuyển thành một phiên `legacy-<peerId>`. Tối đa 200 dòng mỗi phiên; dòng cũ nhất bị bỏ. Ghi đĩa theo cụm, qua file tạm rồi đổi tên.
+Mỗi máy có nhiều phiên chat với cùng một peer. Metadata phiên nằm trong `sessions` / `openSessions` trong `config.json` (userData Electron). Lịch sử từng phiên nằm file riêng `transcripts/<sessionId>.json` cạnh `config.json`; mở phiên hoặc đụng tới mới đọc vào RAM. Bản cũ nhét `transcripts` trong `config.json` được tách ra file khi mở app lần đầu. Hội thoại cũ, trước khi có phiên, được chuyển thành một phiên `legacy-<peerId>`. Tối đa 200 dòng mỗi phiên; dòng cũ nhất bị bỏ. Ghi đĩa theo cụm (config và từng file phiên), qua file tạm rồi đổi tên.
 
 Icon **Phiên mới** tạo một phiên trống và báo cho máy kia cùng id, để tin sau vào đúng phiên đó. Ô tên dưới tiêu đề sửa tên phiên đang mở; Enter lưu. Tên đã sửa không bị tin nhắn ghi đè, và được gửi sang máy kia. Agent dựng prompt chỉ từ dòng của phiên đang trả lời, không lẫn phiên khác.
 
@@ -292,7 +294,9 @@ Chỉ socket đã qua `hello` và đang nối mới được xử lý `chat`. Bu
 | Đoạn trích đưa vào prompt | 6000 ký tự |
 | Prompt gửi CLI | Nguyên văn, gzip trong `prompt-cache`, đọc lại rồi đưa qua stdin |
 | Chờ `/trigger` từ app | Đến khi agent trả lời xong |
-| Ô soạn khóa khi agent đang trả lời | 3 phút, rồi mở lại; agent vẫn chạy |
+| Ô soạn khóa khi agent đang trả lời (chỉ chat 1-1) | 15 giây, rồi mở lại; agent vẫn chạy |
+| Hàng đợi agent mỗi máy (đang chạy + chờ) | 5 |
+| Prompt nhóm lớn (tin gần) | 40 + tin @ mình |
 | Chờ gửi file | 120 giây |
 | Nhịp gửi `delta` | 80 ms |
 | Tắt “đang nhập” khi im | 900 ms ở máy gõ, 2,5 giây ở máy nhận |

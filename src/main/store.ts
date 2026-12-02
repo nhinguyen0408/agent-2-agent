@@ -23,7 +23,8 @@ type Disk = {
   trusted: Record<string, TrustedPeer>;
   sessions?: Record<string, ChatSession[]>;
   openSessions?: Record<string, string>;
-  transcripts: Record<string, ChatLine[]>;
+  /** @deprecated Chỉ còn khi migrate từ bản cũ nhét transcript vào config. */
+  transcripts?: Record<string, ChatLine[]>;
   briefs?: Record<string, ProjectBrief>;
   groups?: GroupRoom[];
   nicknames?: Record<string, string>;
@@ -35,6 +36,8 @@ export type TopicQueue = {
   peerKey: string;
   items: QueuedTopic[];
 };
+
+const SESSION_ID = /^[a-zA-Z0-9_-]{1,80}$/;
 
 export function defaultSettings(profile: string): Settings {
   const name = profile === "default" ? os.hostname() : `Agent ${profile}`;
@@ -59,11 +62,13 @@ export function defaultSettings(profile: string): Settings {
 
 export class Store {
   readonly file: string;
+  readonly transcriptDir: string;
   peerId: string;
   settings: Settings;
   trusted: Record<string, TrustedPeer>;
   sessions: Record<string, ChatSession[]>;
   openSessions: Record<string, string>;
+  /** Cache transcript đã hydrate; truy cập key sẽ lazy-load từ đĩa. */
   transcripts: Record<string, ChatLine[]>;
   briefs: Record<string, ProjectBrief>;
   groups: GroupRoom[];
@@ -71,8 +76,15 @@ export class Store {
   topicQueues: Record<string, TopicQueue>;
   todos: TodoTask[];
 
+  private readonly cache: Record<string, ChatLine[]> = {};
+  private readonly loaded = new Set<string>();
+  private readonly dirty = new Set<string>();
+  private readonly removed = new Set<string>();
+  private migrated = false;
+
   constructor(profile: string) {
     this.file = path.join(app.getPath("userData"), "config.json");
+    this.transcriptDir = path.join(app.getPath("userData"), "transcripts");
     const fresh = defaultSettings(profile);
     const disk = readDisk(this.file);
     this.peerId = disk?.peerId || randomUUID();
@@ -81,20 +93,64 @@ export class Store {
     const history = migrateHistory(disk);
     this.sessions = history.sessions;
     this.openSessions = history.openSessions;
-    this.transcripts = history.transcripts;
     this.briefs = sanitizeBriefs(disk?.briefs);
     this.groups = sanitizeGroups(disk?.groups);
     this.nicknames = sanitizeNicknames(disk?.nicknames);
     this.topicQueues = sanitizeTopicQueues(disk?.topicQueues);
     this.todos = sanitizeTodos(disk?.todos);
-    for (const lines of Object.values(this.transcripts)) {
-      for (const line of lines) {
-        if (line.pending) {
-          line.pending = false;
-          if (!line.text.trim()) line.text = "(dở dang)";
-        }
+    this.transcripts = this.installTranscriptProxy();
+    if (Object.keys(history.transcripts).length) {
+      for (const [sessionId, lines] of Object.entries(history.transcripts)) {
+        if (!SESSION_ID.test(sessionId) || !Array.isArray(lines)) continue;
+        this.cache[sessionId] = sealPending(lines);
+        this.loaded.add(sessionId);
+        this.dirty.add(sessionId);
+      }
+      this.migrated = true;
+    }
+    fs.mkdirSync(this.transcriptDir, { recursive: true });
+    for (const sessionId of Object.values(this.openSessions)) this.ensureTranscript(sessionId);
+    if (this.migrated) this.save();
+  }
+
+  /** Đảm bảo transcript nằm trong RAM (đọc file nếu chưa). */
+  ensureTranscript(sessionId: string): ChatLine[] {
+    if (!SESSION_ID.test(sessionId)) return [];
+    if (!this.loaded.has(sessionId)) this.loadTranscript(sessionId, this.cache);
+    return this.cache[sessionId] ?? [];
+  }
+
+  /** Mọi sessionId đang có trong danh sách phiên. */
+  knownSessionIds(): string[] {
+    const ids = new Set<string>();
+    for (const list of Object.values(this.sessions)) {
+      for (const session of list) {
+        if (SESSION_ID.test(session.id)) ids.add(session.id);
       }
     }
+    for (const id of this.loaded) ids.add(id);
+    return [...ids];
+  }
+
+  /** Các phiên đã nằm trong RAM (đã mở hoặc vừa đụng). */
+  loadedIds(): string[] {
+    return [...this.loaded];
+  }
+
+  /** Hydrate vài phiên rồi trả map chỉ gồm chúng (cho snapshot UI). */
+  pickTranscripts(sessionIds: Iterable<string>): Record<string, ChatLine[]> {
+    const out: Record<string, ChatLine[]> = {};
+    for (const id of sessionIds) {
+      if (!SESSION_ID.test(id)) continue;
+      out[id] = this.ensureTranscript(id);
+    }
+    return out;
+  }
+
+  markTranscriptDirty(sessionId: string): void {
+    if (!SESSION_ID.test(sessionId)) return;
+    this.dirty.add(sessionId);
+    this.removed.delete(sessionId);
   }
 
   save(): void {
@@ -104,22 +160,110 @@ export class Store {
       trusted: this.trusted,
       sessions: this.sessions,
       openSessions: this.openSessions,
-      transcripts: this.transcripts,
       briefs: this.briefs,
       groups: this.groups,
       nicknames: this.nicknames,
       topicQueues: this.topicQueues,
       todos: this.todos,
     };
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(disk, null, 2), "utf8");
-    try {
-      fs.renameSync(tmp, this.file);
-    } catch {
-      fs.copyFileSync(tmp, this.file);
-      fs.rmSync(tmp, { force: true });
+    atomicWrite(this.file, JSON.stringify(disk, null, 2));
+    fs.mkdirSync(this.transcriptDir, { recursive: true });
+    // Ghi mọi phiên đã hydrate: core hay sửa ChatLine tại chỗ (không qua Proxy set).
+    const writeIds = new Set([...this.loaded, ...this.dirty]);
+    for (const sessionId of writeIds) {
+      if (!SESSION_ID.test(sessionId) || this.removed.has(sessionId)) continue;
+      atomicWrite(this.transcriptPath(sessionId), JSON.stringify(this.cache[sessionId] ?? []));
     }
+    this.dirty.clear();
+    for (const sessionId of [...this.removed]) {
+      if (SESSION_ID.test(sessionId)) {
+        try {
+          fs.rmSync(this.transcriptPath(sessionId), { force: true });
+        } catch {
+          /* bỏ qua */
+        }
+      }
+      this.removed.delete(sessionId);
+    }
+  }
+
+  private transcriptPath(sessionId: string): string {
+    return path.join(this.transcriptDir, `${sessionId}.json`);
+  }
+
+  private installTranscriptProxy(): Record<string, ChatLine[]> {
+    const store = this;
+    return new Proxy(this.cache, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && SESSION_ID.test(prop)) store.loadTranscript(prop, target);
+        return Reflect.get(target, prop, receiver);
+      },
+      set(target, prop, value) {
+        if (typeof prop !== "string" || !SESSION_ID.test(prop)) return false;
+        target[prop] = Array.isArray(value) ? value : [];
+        store.loaded.add(prop);
+        store.dirty.add(prop);
+        store.removed.delete(prop);
+        return true;
+      },
+      deleteProperty(target, prop) {
+        if (typeof prop !== "string") return false;
+        delete target[prop];
+        store.loaded.delete(prop);
+        store.dirty.delete(prop);
+        if (SESSION_ID.test(prop)) store.removed.add(prop);
+        return true;
+      },
+      has(target, prop) {
+        if (typeof prop === "string" && SESSION_ID.test(prop)) {
+          if (store.loaded.has(prop) || prop in target) return prop in target;
+          return fs.existsSync(store.transcriptPath(prop));
+        }
+        return Reflect.has(target, prop);
+      },
+      ownKeys(target) {
+        return Reflect.ownKeys(target);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === "string" && SESSION_ID.test(prop)) store.loadTranscript(prop, target);
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+  }
+
+  private loadTranscript(sessionId: string, target: Record<string, ChatLine[]>): void {
+    if (this.loaded.has(sessionId) || !SESSION_ID.test(sessionId)) return;
+    this.loaded.add(sessionId);
+    try {
+      const raw = fs.readFileSync(this.transcriptPath(sessionId), "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      target[sessionId] = sealPending(Array.isArray(parsed) ? (parsed as ChatLine[]) : []);
+    } catch {
+      target[sessionId] = [];
+    }
+  }
+}
+
+function sealPending(lines: ChatLine[]): ChatLine[] {
+  for (const line of lines) {
+    if (!line || typeof line !== "object") continue;
+    if (line.pending) {
+      line.pending = false;
+      if (!String(line.text ?? "").trim()) line.text = "(dở dang)";
+    }
+  }
+  return lines;
+}
+
+function atomicWrite(file: string, body: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, body, "utf8");
+  try {
+    fs.renameSync(tmp, file);
+  } catch {
+    fs.copyFileSync(tmp, file);
+    fs.rmSync(tmp, { force: true });
   }
 }
 
@@ -160,7 +304,7 @@ function sanitizeTopicQueues(input: unknown): Record<string, TopicQueue> {
   if (!input || typeof input !== "object") return {};
   const queues: Record<string, TopicQueue> = {};
   for (const [sessionId, value] of Object.entries(input as Record<string, unknown>)) {
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(sessionId) || !value || typeof value !== "object") continue;
+    if (!SESSION_ID.test(sessionId) || !value || typeof value !== "object") continue;
     const raw = value as Partial<TopicQueue>;
     const peerKey = String(raw.peerKey ?? "").slice(0, 120);
     const items = sanitizeQueue(raw.items);
@@ -177,7 +321,7 @@ function sanitizeNicknames(input: unknown): Record<string, string> {
   if (!input || typeof input !== "object") return {};
   const nicknames: Record<string, string> = {};
   for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(key) || typeof value !== "string") continue;
+    if (!SESSION_ID.test(key) || typeof value !== "string") continue;
     const name = value.replace(/\s+/g, " ").trim().slice(0, 40);
     if (!name || name.toLowerCase() === "me") continue;
     nicknames[key] = name;
@@ -267,7 +411,7 @@ function sanitizeSessionMap(raw: Record<string, ChatSession[]>): Record<string, 
       if (cli) next.cli = cli;
       else delete next.cli;
       const contextAfter = String(session?.contextAfter ?? "").trim();
-      if (/^[a-zA-Z0-9_-]{1,80}$/.test(contextAfter)) next.contextAfter = contextAfter;
+      if (SESSION_ID.test(contextAfter)) next.contextAfter = contextAfter;
       else delete next.contextAfter;
       return next;
     });
@@ -297,7 +441,7 @@ function sanitizeGroups(raw: GroupRoom[] | undefined): GroupRoom[] {
     const id = typeof item.id === "string" ? item.id : "";
     const hostId = typeof item.hostId === "string" ? item.hostId : "";
     const sessionId = typeof item.sessionId === "string" ? item.sessionId : "";
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !hostId || !sessionId || sessionId.length > 80) continue;
+    if (!SESSION_ID.test(id) || !hostId || !sessionId || sessionId.length > 80) continue;
     const members = sanitizeMembers(item.members);
     if (!members.some((member) => member.peerId === hostId)) continue;
     const title = String(item.title || "Nhóm").replace(/\s+/g, " ").trim().slice(0, 42) || "Nhóm";

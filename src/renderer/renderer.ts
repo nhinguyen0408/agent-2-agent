@@ -1391,8 +1391,19 @@ function boot(host: HTMLElement): void {
   const remoteReplyAt = new Map<string, number>();
   const composerReleased = new Map<string, number>();
 
-  function composerWait(lines: ChatLine[], peerIds: string[], sessionId: string, activity: Record<string, PeerActivity>): { locked: boolean; stop: boolean } {
+  function composerWait(
+    lines: ChatLine[],
+    peerIds: string[],
+    sessionId: string,
+    activity: Record<string, PeerActivity>,
+    opts?: { lockRemote?: boolean; selfId?: string },
+  ): { locked: boolean; stop: boolean } {
+    const lockRemote = opts?.lockRemote !== false;
+    const selfId = opts?.selfId ?? "";
     const pending = lines.find((line) => line.kind === "agent" && line.pending && !line.aside);
+    const localPending = Boolean(
+      pending && (!selfId || pending.fromPeerId === selfId) && (composerReleased.get(sessionId) ?? 0) < pending.createdAt,
+    );
     let released = composerReleased.get(sessionId) ?? 0;
     if (pending && pending.createdAt > released) {
       composerReleased.delete(sessionId);
@@ -1415,14 +1426,34 @@ function boot(host: HTMLElement): void {
     const since = stamps.length ? Math.min(...stamps) : 0;
     const age = since ? Date.now() - since : 0;
     const waiting = freshPending || remoteIds.length > 0;
-    const locked = waiting && age < REPLY_WAIT_MS;
+    // Nhóm: không khóa composer. 1-1: khóa ngắn khi agent (local/remote) đang trả lời.
+    const locked = lockRemote && waiting && age < REPLY_WAIT_MS;
     window.clearTimeout(composerTimer);
     if (locked && since) {
       composerTimer = window.setTimeout(() => {
         if (state) paint(state);
       }, Math.max(0, REPLY_WAIT_MS - age) + 40);
     }
-    return { locked, stop: waiting };
+    return { locked, stop: localPending || (lockRemote && waiting) };
+  }
+
+  function replyQueueNote(next: AppState, peerKey: string, _sessionId: string, lines: ChatLine[]): string {
+    const depth = next.replyQueues?.[peerKey] ?? 0;
+    if (depth <= 0) return "";
+    const localPending = lines.some((line) => line.kind === "agent" && line.pending && !line.aside && line.fromPeerId === next.self.peerId);
+    // Đang trả lời thì không cần báo; chỉ báo khi còn lượt xếp hàng sau lượt hiện tại.
+    const waiting = localPending ? depth - 1 : depth;
+    if (waiting <= 0) return "";
+    return `Còn ${waiting} lượt agent chờ trên máy này…`;
+  }
+
+  function groupActivityBanner(next: AppState, group: GroupRoom, sessionId: string): string {
+    const bits = group.members
+      .filter((member) => member.peerId !== next.self.peerId)
+      .map((member) => activitySentence(displayName(next, member.peerId, member.name), next.activity[member.peerId], sessionId))
+      .filter(Boolean);
+    if (bits.length <= 3) return bits.join(" ");
+    return `${bits.slice(0, 3).join(" ")} và ${bits.length - 3} người khác…`;
   }
 
   function agentHold(next: AppState, peerKey: string): { sessionId: string; title: string } | null {
@@ -1433,11 +1464,14 @@ function boot(host: HTMLElement): void {
       const title = next.sessions.find((item) => item.id === sessionId)?.title.replace(/\s+/g, " ").trim();
       return { sessionId, title: title || fallback };
     };
+    // Turn còn lượt → cho phép Hủy để gỡ kẹt cả nhóm. Pending chỉ tính agent máy này (không bắt delta máy khác).
     if (group?.turn && group.turn.left > 0 && group.sessionId) return titled(group.sessionId);
     const sessions = next.sessions.filter((item) => item.peerId === peerKey);
     for (const session of sessions) {
       const lines = next.transcripts[session.id] ?? [];
-      if (lines.some((line) => line.kind === "agent" && line.pending)) return titled(session.id, session.title);
+      if (lines.some((line) => line.kind === "agent" && line.pending && line.fromPeerId === next.self.peerId)) {
+        return titled(session.id, session.title);
+      }
     }
     for (const session of sessions) {
       if (next.briefs[session.id]?.running) return titled(session.id, session.title);
@@ -1465,7 +1499,11 @@ function boot(host: HTMLElement): void {
   }
 
   function sessionHasSpeech(next: AppState, sessionId: string): boolean {
-    return (next.transcripts[sessionId] ?? []).some((line) => line.kind !== "system" && !line.aside && line.text.trim());
+    const lines = next.transcripts[sessionId];
+    if (lines) return lines.some((line) => line.kind !== "system" && !line.aside && line.text.trim());
+    // Transcript chưa hydrate trong snapshot: vẫn cho vào danh sách nếu phiên đã có hoạt động.
+    const session = next.sessions.find((item) => item.id === sessionId);
+    return Boolean(session && session.updatedAt > session.createdAt);
   }
 
   function summaryOwner(next: AppState, session: AppState["sessions"][number]): { key: string; name: string; kind: "person" | "group"; search: string } {
@@ -1626,7 +1664,9 @@ function boot(host: HTMLElement): void {
       if (typingOn) noteTyping(false);
     }
     const typing = must<HTMLElement>("#typing");
-    const activityText = activitySentence(peer.name, next.activity[peer.peerId], sessionId);
+    const activityText = [activitySentence(peer.name, next.activity[peer.peerId], sessionId), replyQueueNote(next, peer.peerId, sessionId, next.transcripts[sessionId] ?? [])]
+      .filter(Boolean)
+      .join(" ");
     typing.hidden = !activityText;
     typing.textContent = activityText;
     const link = must<HTMLButtonElement>("#link");
@@ -1660,8 +1700,14 @@ function boot(host: HTMLElement): void {
       hit?.scrollIntoView({ block: "center" });
     }
     const canSend = connected || Boolean(peer.token);
-    const waiting = composerWait(lines, [peer.peerId], sessionId, next.activity);
-    setComposer(waiting.locked, canSend, "Tin nhắn thường. Gõ @đối phương để gọi agent đó, @me là máy này…", waiting.stop || Boolean(agentHold(next, peer.peerId)));
+    const waiting = composerWait(lines, [peer.peerId], sessionId, next.activity, { lockRemote: true, selfId: next.self.peerId });
+    const queueDepth = next.replyQueues?.[peer.peerId] ?? 0;
+    setComposer(
+      waiting.locked,
+      canSend,
+      "Tin nhắn thường. Gõ @đối phương để gọi agent đó, @me là máy này…",
+      waiting.stop || queueDepth > 0 || Boolean(agentHold(next, peer.peerId)),
+    );
     paintBrief(sessionId, next.briefs[sessionId], lines, connected, "");
     paintCodingButton(sessionId);
     must<HTMLInputElement>("#brief-topic").placeholder = "Việc hai agent cần bàn";
@@ -1725,11 +1771,7 @@ function boot(host: HTMLElement): void {
     const linked = host || next.peers.some((peer) => peer.peerId === group.hostId && peer.status === "connected");
     const lines = next.transcripts[sessionId] ?? [];
     const typing = must<HTMLElement>("#typing");
-    const activityText = group.members
-      .filter((member) => member.peerId !== next.self.peerId)
-      .map((member) => activitySentence(member.name, next.activity[member.peerId], sessionId))
-      .filter(Boolean)
-      .join(" ");
+    const activityText = [groupActivityBanner(next, group, sessionId), replyQueueNote(next, key, sessionId, lines)].filter(Boolean).join(" ");
     typing.hidden = !activityText;
     typing.textContent = activityText;
     const link = must<HTMLButtonElement>("#link");
@@ -1768,8 +1810,14 @@ function boot(host: HTMLElement): void {
     }
     must<HTMLButtonElement>("#new-session").disabled = false;
     const others = group.members.filter((member) => member.peerId !== next.self.peerId).map((member) => member.peerId);
-    const waiting = composerWait(lines, others, sessionId, next.activity);
-    setComposer(waiting.locked, linked, "Nhắn trong nhóm. Gõ @ để gọi agent, @me là máy này…", waiting.stop || Boolean(group.turn && group.turn.left > 0));
+    const waiting = composerWait(lines, others, sessionId, next.activity, { lockRemote: false, selfId: next.self.peerId });
+    const queueDepth = next.replyQueues?.[key] ?? 0;
+    setComposer(
+      false,
+      linked,
+      "Nhắn trong nhóm. Gõ @ để gọi agent, @me là máy này…",
+      waiting.stop || queueDepth > 0 || Boolean(group.turn && group.turn.left > 0),
+    );
     paintBrief(sessionId, next.briefs[sessionId], lines, linked, turnName);
     paintCodingButton(sessionId);
     paintGroupBar(next, group);

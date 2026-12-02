@@ -79,7 +79,15 @@ import type {
   WireGroupTurn,
   WireResume,
 } from "../shared/types";
-import { DEFAULT_PORT, PORT_SPAN, cliClientLabel, providerLabel } from "../shared/types";
+import {
+  DEFAULT_PORT,
+  GROUP_FOCUS_RECENT,
+  PORT_SPAN,
+  REPLY_DEBOUNCE_MS,
+  REPLY_QUEUE_MAX,
+  cliClientLabel,
+  providerLabel,
+} from "../shared/types";
 import { AccessDenied, deniedRoles, denialText, latestRequest } from "../shared/access";
 import { AgentHost, CliResumeUnsupported, CliSessionLost, type ModelTurn } from "./agents";
 import { CodingWatch, type CodingTrace } from "./codingTerm";
@@ -168,6 +176,10 @@ export class AppCore {
   private readonly activity = new Map<string, PeerActivity>();
   private readonly activityTimers = new Map<string, NodeJS.Timeout>();
   private readonly replySessions = new Map<string, string>();
+  /** Số lượt agent đang chạy + xếp hàng theo peerKey / group:<id>. */
+  private readonly replyDepth = new Map<string, number>();
+  /** Chống enqueue trùng theo peerKey|callerLineId. */
+  private readonly replyAskAt = new Map<string, number>();
   private readonly unread = new Set<string>();
   private readonly noticeAt = new Map<string, number>();
   private watchPeer = "";
@@ -324,7 +336,12 @@ export class AppCore {
       sessions: Object.values(this.store.sessions).flat(),
       openSession: { ...this.store.openSessions },
       unreadSessions: [...this.unread],
-      transcripts: this.store.transcripts,
+      transcripts: this.store.pickTranscripts([
+        ...Object.values(this.store.openSessions),
+        ...this.unread,
+        ...this.store.knownSessionIds().filter((id) => Boolean(this.store.briefs[id]?.running)),
+        ...this.store.loadedIds(),
+      ]),
       briefs: this.viewBriefs(),
       queues: Object.fromEntries(Object.entries(this.store.topicQueues).map(([sessionId, queue]) => [sessionId, queue.items])),
       groups: this.store.groups.map((room) => ({
@@ -333,6 +350,7 @@ export class AppCore {
       })),
       nicknames: { ...this.store.nicknames },
       todos: this.store.todos.map((task) => ({ ...task })),
+      replyQueues: Object.fromEntries(this.replyDepth),
       logs: [...this.logs],
     };
   }
@@ -1521,17 +1539,55 @@ export class AppCore {
     const result = new Promise<string>((resolve) => {
       resolveOut = resolve;
     });
+    const depth = this.replyDepth.get(peerId) ?? 0;
+    if (depth >= REPLY_QUEUE_MAX) {
+      this.tell(bound, peerId, `Hàng đợi agent đã đầy (${REPLY_QUEUE_MAX}). Đợi lượt hiện tại xong rồi @ lại.`);
+      // Đã được xếp speaker nhưng không chạy được → nhả lượt kẻo kẹt cả nhóm.
+      if (groupId && !this.aborts.has(peerId)) this.abandonGroupSpeech(groupId, bound);
+      resolveOut("");
+      return result;
+    }
+    if (!loop) {
+      const caller = this.latestCaller(bound);
+      if (caller && depth > 0) {
+        const askKey = `${peerId}|${caller.id}`;
+        const last = this.replyAskAt.get(askKey) ?? 0;
+        if (Date.now() - last < REPLY_DEBOUNCE_MS) {
+          resolveOut("");
+          return result;
+        }
+        this.replyAskAt.set(askKey, Date.now());
+      } else if (caller) {
+        this.replyAskAt.set(`${peerId}|${caller.id}`, Date.now());
+      }
+    }
+    this.replyDepth.set(peerId, depth + 1);
+    this.push();
     const run = async () => {
+      const releaseSlot = () => {
+        const left = (this.replyDepth.get(peerId) ?? 1) - 1;
+        if (left <= 0) this.replyDepth.delete(peerId);
+        else this.replyDepth.set(peerId, left);
+        this.push();
+      };
       if ((this.epochs.get(peerId) ?? 0) !== epoch) {
+        releaseSlot();
+        if (groupId) this.abandonGroupSpeech(groupId, bound);
         resolveOut("");
         return;
       }
       if (loop && !this.briefContinues(bound)) {
+        releaseSlot();
+        if (groupId) this.abandonGroupSpeech(groupId, bound);
         resolveOut("");
         return;
       }
+      const roomEarly = groupId ? this.groupById(groupId) : undefined;
+      const focusHistory = Boolean(roomEarly && !groupBriefAllowed(roomEarly.members.length));
       const owner = this.selfMentionTurn(bound);
-      const blocked = owner ? [] : deniedRoles(latestRequest(this.modelHistory(bound)), this.store.settings.access, "request");
+      const blocked = owner
+        ? []
+        : deniedRoles(latestRequest(this.modelHistory(bound, "", { focus: focusHistory })), this.store.settings.access, "request");
       if (blocked.length) {
         if (loop) {
           const brief = this.store.briefs[bound];
@@ -1550,6 +1606,7 @@ export class AppCore {
           createdAt,
         });
         this.publishAgentSpeech(peerId, bound, id, createdAt, text, groupId, loop);
+        releaseSlot();
         resolveOut(text);
         return;
       }
@@ -1571,7 +1628,7 @@ export class AppCore {
       if (coding) this.attachCodingLog(bound, id);
       this.pushNow();
       this.notifyActivity(peerId, { replying: true, sessionId: bound });
-      const room = groupId ? this.groupById(groupId) : undefined;
+      const room = groupId ? this.groupById(groupId) : roomEarly;
       try {
         const provider = this.store.settings.provider;
         const skillDir = configuredSkillDir(this.store.settings);
@@ -1599,7 +1656,7 @@ export class AppCore {
                   .map((member) => member.name)
                   .join(", ") || "cả nhóm"
               : this.endpoints.get(peerId)?.name || this.store.trusted[peerId]?.name || "máy kia",
-            history: this.modelHistory(bound, after),
+            history: this.modelHistory(bound, after, { focus: focusHistory }),
             signal: controller.signal,
             fileRelay: room ? undefined : { url: `http://127.0.0.1:${this.port}/relay-file/${peerId}` },
             readings: this.readings(bound),
@@ -1672,6 +1729,7 @@ export class AppCore {
         const text = result.text;
         if ((this.epochs.get(peerId) ?? 0) !== epoch || controller.signal.aborted) {
           this.finishAborted(bound, id);
+          if (groupId) this.abandonGroupSpeech(groupId, bound);
           resolveOut("");
           return;
         }
@@ -1700,6 +1758,7 @@ export class AppCore {
         }
         if (isAbort(err) || (this.epochs.get(peerId) ?? 0) !== epoch) {
           this.finishAborted(bound, id);
+          if (groupId) this.abandonGroupSpeech(groupId, bound);
           resolveOut("");
           return;
         }
@@ -1721,10 +1780,12 @@ export class AppCore {
             createdAt,
           });
         }
+        if (groupId) this.abandonGroupSpeech(groupId, bound);
         this.pushNow();
         this.scheduleSave();
         resolveOut("");
       } finally {
+        releaseSlot();
         if (this.replySessions.get(peerId) === bound) this.replySessions.delete(peerId);
         this.notifyActivity(peerId, { replying: false, sessionId: bound });
         if (this.aborts.get(peerId) === controller) this.aborts.delete(peerId);
@@ -1938,8 +1999,8 @@ export class AppCore {
     return voiceName(base, true);
   }
 
-  private modelHistory(sessionId: string, afterLineId = ""): ModelTurn[] {
-    const lines = this.store.transcripts[sessionId] ?? [];
+  private modelHistory(sessionId: string, afterLineId = "", opts?: { focus?: boolean }): ModelTurn[] {
+    const lines = this.store.ensureTranscript(sessionId);
     let skipping = Boolean(afterLineId);
     const picked: ChatLine[] = [];
     for (const line of lines) {
@@ -1949,7 +2010,8 @@ export class AppCore {
       }
       picked.push(line);
     }
-    const source = afterLineId && skipping ? lines.filter((line) => !line.pending).slice(-1) : picked;
+    let source = afterLineId && skipping ? lines.filter((line) => !line.pending).slice(-1) : picked;
+    if (opts?.focus) source = this.focusGroupLines(sessionId, source);
     const items: ModelTurn[] = [];
     for (const line of source) {
       if (line.pending || line.kind === "system" || line.aside) continue;
@@ -1972,6 +2034,30 @@ export class AppCore {
       }
     }
     return items;
+  }
+
+  /** Nhóm lớn: giữ tin gần + tin @ mình + cụm quanh người vừa gọi. */
+  private focusGroupLines(sessionId: string, lines: ChatLine[]): ChatLine[] {
+    const self = this.store.peerId;
+    const useful = lines.filter((line) => !line.pending && line.kind !== "system" && !line.aside);
+    if (useful.length <= GROUP_FOCUS_RECENT) return useful;
+    const keep = new Set<string>();
+    for (const line of useful.slice(-GROUP_FOCUS_RECENT)) keep.add(line.id);
+    for (const line of useful) {
+      if (line.mentions?.some((item) => item.peerId === self)) keep.add(line.id);
+    }
+    let callerIdx = -1;
+    for (let i = useful.length - 1; i >= 0; i -= 1) {
+      const line = useful[i];
+      if (line.fromPeerId === self && line.kind === "agent") continue;
+      callerIdx = i;
+      break;
+    }
+    if (callerIdx >= 0) {
+      for (let i = Math.max(0, callerIdx - 5); i <= callerIdx; i += 1) keep.add(useful[i].id);
+    }
+    void sessionId;
+    return useful.filter((line) => keep.has(line.id));
   }
 
   private turnText(line: ChatLine): string {
@@ -2507,10 +2593,12 @@ export class AppCore {
       return false;
     }
     let changed = false;
-    for (const lines of Object.values(this.store.transcripts)) {
+    for (const sessionId of this.store.knownSessionIds()) {
+      const lines = this.store.ensureTranscript(sessionId);
       for (const line of lines) {
         if (!line.codingLog || path.resolve(line.codingLog) !== resolved) continue;
         delete line.codingLog;
+        this.store.markTranscriptDirty(sessionId);
         changed = true;
       }
     }
@@ -2650,6 +2738,7 @@ export class AppCore {
     const known = (this.store.sessions[peerId] ?? []).some((session) => session.id === sessionId);
     if (known) {
       this.store.openSessions[peerId] = sessionId;
+      this.store.ensureTranscript(sessionId);
       this.watchPeer = peerId;
       this.watchSession = sessionId;
       this.unread.delete(sessionId);
@@ -3054,7 +3143,7 @@ export class AppCore {
 
   private locate(peerId: string, lineId: string): { sessionId: string; line: ChatLine } | undefined {
     for (const session of this.store.sessions[peerId] ?? []) {
-      const line = this.store.transcripts[session.id]?.find((item) => item.id === lineId);
+      const line = this.store.ensureTranscript(session.id).find((item) => item.id === lineId);
       if (line) return { sessionId: session.id, line };
     }
     return undefined;
@@ -3240,7 +3329,7 @@ export class AppCore {
   }
 
   private upsertLine(sessionId: string, line: ChatLine): void {
-    const list = this.store.transcripts[sessionId] ?? [];
+    const list = this.store.ensureTranscript(sessionId);
     const index = list.findIndex((item) => item.id === line.id);
     if (index >= 0) list[index] = line;
     else list.push(line);
@@ -3249,7 +3338,7 @@ export class AppCore {
   }
 
   private findLine(sessionId: string, id: string): ChatLine | undefined {
-    return this.store.transcripts[sessionId]?.find((line) => line.id === id);
+    return this.store.ensureTranscript(sessionId).find((line) => line.id === id);
   }
 
   private system(peerId: string, text: string, file?: FileRef, journal = true): void {
@@ -3472,9 +3561,13 @@ export class AppCore {
     const published = this.publishMentions(spoken, this.aliasList(room.members.map((member) => this.memberRecord(member))));
     wire.text = published.text;
     wire.mentions = published.mentions;
+    const callsSelf = mentions.some((item) => item.peerId === this.store.peerId);
+    const others = mentions.filter((item) => item.peerId !== this.store.peerId);
     const busy = Boolean(room.turn && room.turn.left > 0);
-    if (!busy && mentions.length) wire.queue = "ping";
+    // @me không đi qua turn nhóm (tránh kẹt khi turn còn lượt). Agent khác vẫn xếp ping.
+    if (!busy && others.length) wire.queue = "ping";
     this.dispatchGroup(room, wire);
+    if (callsSelf) void this.enqueueReply(key, sessionId, false, room.id);
   }
 
   private async startGroupBrief(key: string, wanted = ""): Promise<AppState> {
@@ -3835,7 +3928,8 @@ export class AppCore {
     room.turn = body.turn ? sanitizeTicket(body.turn) : null;
     const sessionId = body.sessionId || room.sessionId;
     this.pushNow();
-    if (!body.go || room.turn?.speakerId !== this.store.peerId || this.aborts.has(groupKey(room.id))) return;
+    // Không chặn khi aborts đang có: enqueueReply đã serialize theo group key.
+    if (!body.go || room.turn?.speakerId !== this.store.peerId) return;
     void this.enqueueReply(groupKey(room.id), sessionId, room.turn.mode === "topic", room.id);
   }
 
@@ -4143,15 +4237,25 @@ export class AppCore {
       }
       return;
     }
-    if (!busy && mentions.length) {
-      const ticket = this.skipOffline(room, ticketFrom(speakOrder(room.members, mentions, mentions.length, msg.fromPeerId, "ping"), "ping"));
+    // Ping chỉ xếp agent được @ khác máy gửi. @me do máy gửi tự enqueue, không chiếm turn.
+    const pingTargets = mentions.filter((item) => item.peerId && item.peerId !== msg.fromPeerId);
+    if (!busy && pingTargets.length) {
+      const ticket = this.skipOffline(
+        room,
+        ticketFrom(speakOrder(room.members, pingTargets, pingTargets.length, msg.fromPeerId, "ping"), "ping"),
+      );
       room.turn = ticket;
       msg.turn = ticket;
       msg.cue = Boolean(ticket);
       msg.queue = undefined;
       return;
     }
-    if (busy && mentions.length && room.turn) {
+    if (!busy && mentions.length && !pingTargets.length) {
+      msg.cue = false;
+      msg.queue = undefined;
+      return;
+    }
+    if (busy && pingTargets.length && room.turn) {
       const brief = this.ensureBrief(sessionId);
       const live = room.turn;
       if (brief.coding && live.mode === "topic") {
@@ -4160,7 +4264,7 @@ export class AppCore {
         msg.queue = undefined;
         return;
       }
-      const extra = mentions.map((item) => item.peerId).filter((id) => id && !this.queuedFrom(live, id, live.index + 1));
+      const extra = pingTargets.map((item) => item.peerId).filter((id) => id && !this.queuedFrom(live, id, live.index + 1));
       if (extra.length) room.turn = injectSpeakers(live, extra);
       msg.turn = room.turn;
       msg.cue = false;
@@ -4185,6 +4289,27 @@ export class AppCore {
     if (wire.cue && speaker === this.store.peerId) {
       void this.enqueueReply(groupKey(room.id), wire.sessionId || room.sessionId, room.turn?.mode === "topic", room.id);
     }
+    this.pushNow();
+  }
+
+  /** Nhả / chuyển lượt nhóm khi máy này là speaker nhưng không xuất được câu agent (lỗi, dừng, hàng đầy). */
+  private abandonGroupSpeech(groupId: string, sessionId: string): void {
+    const room = this.groupById(groupId);
+    if (!room) return;
+    const live = room.turn;
+    if (!live || live.speakerId !== this.store.peerId || live.left <= 0) return;
+    const upcoming = this.skipOffline(room, nextTicket(live));
+    room.turn = upcoming;
+    this.relay(room, "group-turn", {
+      groupId: room.id,
+      sessionId: sessionId || room.sessionId,
+      turn: upcoming,
+      go: Boolean(upcoming),
+    } satisfies WireGroupTurn);
+    if (upcoming?.speakerId === this.store.peerId) {
+      void this.enqueueReply(groupKey(room.id), sessionId || room.sessionId, upcoming.mode === "topic", room.id);
+    }
+    this.scheduleSave();
     this.pushNow();
   }
 

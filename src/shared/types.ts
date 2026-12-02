@@ -9,7 +9,14 @@ export type { DiscussFile, DiscussKind } from "./discuss";
 export type { GroupMember, GroupRoom, MentionRef, TurnTicket } from "./group";
 export type { FileRef, WorkFile } from "./preview";
 
-export const REPLY_WAIT_MS = 180_000;
+/** Chat 1-1: khóa composer ngắn khi agent đang trả lời (ms). Nhóm không khóa. */
+export const REPLY_WAIT_MS = 15_000;
+/** Số lượt agent xếp hàng tối đa trên một máy (1 đang chạy + chờ). */
+export const REPLY_QUEUE_MAX = 5;
+/** Chống @ trùng cùng một tin gọi trong khoảng này khi đã có lượt chờ. */
+export const REPLY_DEBOUNCE_MS = 3_000;
+/** Nhóm lớn: số tin gần nhất giữ trong prompt (kèm tin @ mình). */
+export const GROUP_FOCUS_RECENT = 40;
 export const DEFAULT_PORT = 3940;
 export const PORT_SPAN = 30;
 export const DISCOVERY_PORT = 41234;
@@ -231,6 +238,8 @@ export type AppState = {
   groups: GroupRoom[];
   nicknames: Record<string, string>;
   todos: TodoTask[];
+  /** Số lượt agent đang chạy + chờ theo peerKey / group:<id>. */
+  replyQueues: Record<string, number>;
   logs: string[];
 };
 
