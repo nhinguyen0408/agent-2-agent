@@ -218,6 +218,8 @@ Chuyển byte, **không** nhờ agent đọc. Hộp chọn nhận mọi loại f
 
 File đi `POST /inbox-file` không có `x-discuss`. Cả hai phía có dòng hệ thống: bên gửi nói đã gửi và kích thước; bên nhận nói đã lưu và in đường dẫn `Lưu tại …`. Ảnh, HTML, Markdown, âm thanh và video hiện xem trước trong dòng nếu đường dẫn là ổ đĩa Windows (`X:\…`). HTML trong khung chat nằm trong iframe `sandbox` rỗng, nên script không chạy.
 
+Trong **nhóm**, máy gửi tự `POST /inbox-file` tới từng máy còn lại (đã từng nối / có token), gồm đính kèm discuss, **Gửi file**, file context chủ đề và `ket-qua.md`. Host **không** trung chuyển byte nữa — tin chat nhóm vẫn đi qua host. Máy chưa nối 1-1 với người gửi sẽ bị bỏ qua (ghi chú hệ thống); khi mời vào nhóm app cố `autoAccept` nối mesh nếu thấy máy đó trên LAN.
+
 Agent có thể tự gửi file trong thư mục làm việc khi đối phương nhờ. Prompt đưa sẵn lệnh local:
 
 ```text

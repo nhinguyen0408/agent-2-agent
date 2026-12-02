@@ -37,6 +37,7 @@ import {
   codingRoleLabel,
   codingSpeakOrder,
   groupBriefAllowed,
+  groupFileTargets,
   groupKey,
   injectSpeakers,
   mentionTargets,
@@ -3483,6 +3484,7 @@ export class AppCore {
       );
     }
     this.relay(room, "group", this.wireGroup(room));
+    this.meshGroup(room);
     this.scheduleSave();
     this.pushNow();
     this.log(`Đã mời ${member.name} vào nhóm`);
@@ -3605,8 +3607,7 @@ export class AppCore {
     brief.turnLimit = clampTurnLimit(brief.turnLimit, brief.coding ? CODING_TURN_MAX : BRIEF_TURN_MAX);
     this.pushNow();
     try {
-      if (room.hostId === this.store.peerId) await this.pushBriefFilesGroup(room, sessionId);
-      else await this.pushBriefFiles(room.hostId, sessionId, brief);
+      await this.pushBriefFilesGroup(room, sessionId);
     } catch (err) {
       brief.running = false;
       this.groupNote(room, this.recordError(`gửi file context trong nhóm ${room.title}`, err, "Không gửi được file context."), false);
@@ -3707,11 +3708,20 @@ export class AppCore {
       try {
         const stored = await this.storeBriefFile(sessionId, filePath);
         for (const target of this.fileTargets(room)) {
-          if (!this.isLinked(target)) {
+          if (!this.canPostFile(target)) {
             missed = true;
             continue;
           }
-          await this.postBriefFile(target, sessionId, stored.name, stored.data);
+          try {
+            await this.postBriefFile(target, sessionId, stored.name, stored.data);
+          } catch (err) {
+            missed = true;
+            this.groupNote(
+              room,
+              this.recordError(`gửi file context tới ${this.who(target)}`, err, "Không gửi được file context tới một máy."),
+              false,
+            );
+          }
         }
         const next = { name: stored.name, kind: stored.kind, excerpt: stored.excerpt };
         const index = brief.files.findIndex((file) => file.name === stored.name);
@@ -3739,9 +3749,13 @@ export class AppCore {
     if (ref) allowPreview(resolved);
     let sent = 0;
     for (const target of this.fileTargets(room)) {
-      if (!this.isLinked(target)) continue;
-      await this.postFile(target, name, data);
-      sent += 1;
+      if (!this.canPostFile(target)) continue;
+      try {
+        await this.postFile(target, name, data);
+        sent += 1;
+      } catch (err) {
+        this.groupNote(room, this.recordError(`gửi file tới ${this.who(target)}`, err, "Không gửi được file tới một máy."), false);
+      }
     }
     const note = this.groupNote(
       room,
@@ -3799,7 +3813,7 @@ export class AppCore {
     });
     socket.on("group-result", (body: { groupId?: string; sessionId?: string; text?: string }) => {
       const id = peerId();
-      if (id) void this.onGroupResult(id, body);
+      if (id) this.onGroupResult(id, body);
     });
     socket.on("group-session-new", (body: { groupId?: string }) => {
       const id = peerId();
@@ -3859,20 +3873,7 @@ export class AppCore {
     this.arrive(groupKey(room.id), sessionId, room.title, `${msg.fromName || "Máy"}: ${String(msg.text ?? "")}`);
     const hostTurn = room.hostId === this.store.peerId && msg.fromPeerId === socketPeer;
     if (hostTurn) {
-      if (msg.queue === "topic" && msg.brief) {
-        try {
-          await this.pushBriefFilesGroup(room, sessionId, msg.fromPeerId);
-        } catch (err) {
-          this.groupNote(room, this.recordError(`chuyển file context trong nhóm ${room.title}`, err, "Không chuyển được file context."), true);
-        }
-      }
-      if (msg.attachment) {
-        try {
-          await this.forwardAttachment(room, msg);
-        } catch (err) {
-          this.groupNote(room, this.recordError(`chuyển file đính kèm trong nhóm ${room.title}`, err, "Không chuyển được file đính kèm."), true);
-        }
-      }
+      // Byte file (đính kèm / context) do máy gửi POST thẳng tới từng member; host chỉ relay chat.
       this.planIncoming(room, msg);
       this.relay(room, "group-chat", msg, socketPeer);
       this.afterPlan(room, msg, socketPeer);
@@ -4070,6 +4071,7 @@ export class AppCore {
     const stillOpen = previous && (this.store.sessions[key] ?? []).some((session) => session.id === previous);
     this.store.openSessions[key] = stillOpen ? previous : sessionId;
     this.ingestGroupHistory(room, sessionId, body.history ?? []);
+    this.meshGroup(room);
     this.scheduleSave();
     this.pushNow();
   }
@@ -4537,11 +4539,24 @@ export class AppCore {
     return false;
   }
 
-  private fileTargets(room: GroupRoom): string[] {
-    if (room.hostId === this.store.peerId) {
-      return room.members.map((member) => member.peerId).filter((id) => id !== this.store.peerId);
+  /** Cố nối 1-1 với member khác (auto-accept) để gửi file thẳng không cần host. */
+  private meshGroup(room: GroupRoom): void {
+    for (const member of room.members) {
+      if (member.peerId === this.store.peerId) continue;
+      this.maybeAutoConnect(member.peerId);
     }
-    return [room.hostId];
+  }
+
+  /** Mọi máy khác trong nhóm — người gửi tự POST, không qua host. */
+  private fileTargets(room: GroupRoom): string[] {
+    return groupFileTargets(room.members, this.store.peerId);
+  }
+
+  /** Đủ token + địa chỉ để gọi /inbox-file (không bắt buộc socket đang mở). */
+  private canPostFile(peerId: string): boolean {
+    const endpoint = this.endpoints.get(peerId) ?? this.endpointFromTrusted(peerId);
+    const token = this.store.trusted[peerId]?.token;
+    return Boolean(endpoint?.port && token && this.fileHosts(peerId).length);
   }
 
   private async deliverGroupFile(room: GroupRoom, filePath: string): Promise<DiscussFile> {
@@ -4553,9 +4568,18 @@ export class AppCore {
     const rel = path.relative(root, resolved);
     const localPath = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? resolved : await saveReceivedFile(root, path.basename(resolved), data);
     let remoteName = path.basename(localPath);
+    let sent = 0;
     for (const target of this.fileTargets(room)) {
-      if (!this.isLinked(target)) continue;
-      remoteName = await this.postFile(target, path.basename(localPath), data, true);
+      if (!this.canPostFile(target)) continue;
+      try {
+        remoteName = await this.postFile(target, path.basename(localPath), data, true);
+        sent += 1;
+      } catch (err) {
+        this.groupNote(room, this.recordError(`gửi file đính kèm tới ${this.who(target)}`, err, "Không gửi được file đính kèm tới một máy."), false);
+      }
+    }
+    if (!sent && this.fileTargets(room).length) {
+      throw new Error("Chưa nối được máy nào trong nhóm để gửi file đính kèm.");
     }
     return {
       name: path.basename(localPath),
@@ -4566,27 +4590,11 @@ export class AppCore {
     };
   }
 
-  private async forwardAttachment(room: GroupRoom, msg: WireChat): Promise<void> {
-    const name = safeFileName(String(msg.attachment?.name || ""));
-    if (!name) return;
-    const saved = path.join(path.resolve(this.store.settings.workDir), name);
-    if (!fs.existsSync(saved)) return;
-    const data = await readFileLimited(saved, MAX_FILE_BYTES);
-    for (const member of room.members) {
-      if (member.peerId === this.store.peerId || member.peerId === msg.fromPeerId || !this.isLinked(member.peerId)) continue;
-      try {
-        await this.postFile(member.peerId, name, data, true);
-      } catch (err) {
-        this.groupNote(room, this.recordError(`chuyển file đính kèm cho ${this.who(member.peerId)}`, err, "Không chuyển được file đính kèm."), false);
-      }
-    }
-  }
-
   private async pushBriefFilesGroup(room: GroupRoom, sessionId: string, except = ""): Promise<void> {
     const brief = this.store.briefs[sessionId];
     if (!brief?.files.length) return;
     for (const member of room.members) {
-      if (member.peerId === this.store.peerId || member.peerId === except || !this.isLinked(member.peerId)) continue;
+      if (member.peerId === this.store.peerId || member.peerId === except || !this.canPostFile(member.peerId)) continue;
       await this.pushBriefFiles(member.peerId, sessionId, brief);
     }
   }
@@ -5072,16 +5080,17 @@ export class AppCore {
       brief.files.push(entry);
       let sent = 0;
       for (const target of this.fileTargets(room)) {
-        if (!this.isLinked(target)) continue;
-        await this.postBriefFile(target, sessionId, CODING_RESULT_FILE, data);
-        sent += 1;
-      }
-      if (room.hostId !== this.store.peerId) {
-        this.sendTo(room.hostId, "group-result", {
-          groupId: room.id,
-          sessionId,
-          text: data.toString("utf8").slice(0, 200_000),
-        });
+        if (!this.canPostFile(target)) continue;
+        try {
+          await this.postBriefFile(target, sessionId, CODING_RESULT_FILE, data);
+          sent += 1;
+        } catch (err) {
+          this.groupNote(
+            room,
+            this.recordError(`chuyển file kết quả tới ${this.who(target)}`, err, "Không chuyển được file kết quả tới một máy."),
+            false,
+          );
+        }
       }
       const others = room.members.some((member) => member.peerId !== this.store.peerId);
       this.groupNote(
@@ -5099,29 +5108,9 @@ export class AppCore {
     }
   }
 
-  private async onGroupResult(socketPeer: string, body: { groupId?: string; sessionId?: string; text?: string }): Promise<void> {
-    const room = this.groupById(String(body?.groupId || ""));
-    if (!room || room.hostId !== this.store.peerId || socketPeer === room.hostId) return;
-    if (!room.members.some((member) => member.peerId === socketPeer)) return;
-    const sessionId = String(body?.sessionId || room.sessionId || "");
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(sessionId)) return;
-    const folder = briefFolder(this.store.settings.workDir, sessionId);
-    const full = path.join(folder, CODING_RESULT_FILE);
-    if (!fs.existsSync(full)) {
-      const text = String(body?.text || "").trim();
-      if (!text) return;
-      await saveExact(folder, CODING_RESULT_FILE, Buffer.from(text, "utf8"));
-    }
-    if (!fs.existsSync(full)) return;
-    const data = await readFileLimited(full, MAX_FILE_BYTES);
-    for (const member of room.members) {
-      if (member.peerId === this.store.peerId || member.peerId === socketPeer || !this.isLinked(member.peerId)) continue;
-      try {
-        await this.postBriefFile(member.peerId, sessionId, CODING_RESULT_FILE, data);
-      } catch (err) {
-        this.groupNote(room, this.recordError(`chuyển file kết quả cho ${this.who(member.peerId)}`, err, "Không chuyển được file kết quả."), false);
-      }
-    }
+  /** Bản cũ còn gửi group-result nhờ host phát file — bỏ qua; máy gửi tự POST thẳng. */
+  private onGroupResult(_socketPeer: string, _body: { groupId?: string; sessionId?: string; text?: string }): void {
+    return;
   }
 
   private memberName(room: GroupRoom, peerId: string): string {

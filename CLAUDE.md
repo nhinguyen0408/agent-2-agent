@@ -49,7 +49,7 @@ When you add a new window or page, update `build.mjs`. `asar` is off and only `d
 **Networking**
 - `discovery.ts`: UDP multicast announce on `239.255.77.77:41234`. The HTTP/Socket.io port starts at 3940 and is derived from the profile within a 30-port span (`basePort`).
 - HTTP routes in `AppCore`: `/health`, `/identity`, `/peers` (no token); `/knock`, `/trigger` (Bearer token); `/inbox-file`; and the local-only `/relay-file/<peerId>`. The agent's prompt tells it to `curl` that last route to send a workdir file to the peer.
-- The same peer events are wired twice: once on server-side sockets (`socket.on(...)` around core.ts:754) and once on client sockets (around core.ts:888). A new wire event must be added to both. Group events (`group-*`) are wired separately (around core.ts:3208). Large files go via `file-begin/chunk/end` events.
+- The same peer events are wired twice: once on server-side sockets (`socket.on(...)` around core.ts:754) and once on client sockets (around core.ts:888). A new wire event must be added to both. Group events (`group-*`) are wired separately (around core.ts:3208). Large files go via `file-begin/chunk/end` events. In a group, the **sender** POSTs file bytes to each other member via `/inbox-file` (not through the host); chat/turn events still relay via the host.
 - Each peer has a serialized reply queue and an **epoch**. `halt` bumps the epoch, kills CLI processes (`taskkill /t /f` on Windows), and drops queued work from the old epoch.
 
 **Agents** (`src/main/agents.ts`, `AgentHost`)

@@ -15,6 +15,15 @@ export function groupBriefAllowed(memberCount: number): boolean {
   return memberCount > 0 && memberCount <= GROUP_BRIEF_MAX;
 }
 
+/**
+ * Peer nhận file trong nhóm: máy gửi tự POST tới mọi member khác (không qua host).
+ * @param members - danh sách member hiện có
+ * @param selfId - peerId máy đang gửi
+ */
+export function groupFileTargets(members: Array<{ peerId: string }>, selfId: string): string[] {
+  return members.map((member) => member.peerId).filter((id) => id && id !== selfId);
+}
+
 export const CODING_ROLES = ["po", "pm", "ba", "ux", "sa", "be", "fe", "fullstack", "mobile", "data", "devops", "security", "tester"] as const;
 
 export type CodingRole = (typeof CODING_ROLES)[number];
