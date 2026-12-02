@@ -728,12 +728,14 @@ function accessTurn(input: ReplyInput): string {
   if (!card) return "";
   if (input.announceAccess) {
     return [
-      "Lượt đầu của máy này trong chủ đề: mở đầu câu trả lời bằng đúng khối sau, rồi mới bàn việc. Giữ nguyên tiêu đề và hai dòng Được/Không. Không thêm quyền. Khối này không tính vào hạn 500 từ.",
+      "Lượt đầu của máy này trong chủ đề: mở đầu bằng đúng khối QUYỀN dưới đây (một lần), rồi bàn việc. Giữ nguyên tiêu đề, dòng Được và dòng Cấm liệt kê. Không thêm quyền. Không biến danh sách Cấm thành việc cần làm. Khối này không tính vào hạn 500 từ.",
       card,
-      "Không yêu cầu agent khác làm việc họ đã ghi ở mục Không. Nếu họ chưa nêu khối quyền, chỉ bàn luận, chưa giao việc trên máy họ.",
+      "Không giao việc nằm trong mục Cấm liệt kê của máy khác. Nếu họ chưa nêu khối quyền, chỉ bàn luận, chưa giao việc trên máy họ.",
     ].join("\n");
   }
-  if (input.brief.turn > 1) return "Quyền mỗi máy đã nêu ở đầu chủ đề. Không yêu cầu máy khác làm việc nằm trong mục Không của máy đó. Không lặp lại khối quyền của mình.";
+  if (input.brief.turn > 1) {
+    return "Quyền đã nêu ở đầu chủ đề. Không lặp lại khối QUYỀN. Không trả lời chỉ bằng câu từ chối quyền. Bàn tiếp chủ đề/kết quả; chỉ từ chối khi có yêu cầu cụ thể vượt quyền.";
+  }
   return "";
 }
 

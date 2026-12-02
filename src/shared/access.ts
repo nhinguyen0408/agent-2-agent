@@ -330,6 +330,25 @@ export function denialText(roles: AccessRole[]): string {
   return `Không có quyền: ${titles}.`;
 }
 
+/** Bỏ khối công bố/từ chối quyền khỏi mẫu kiểm tra request — tránh khớp nhầm tiêu đề quyền. */
+export function stripAccessNoise(text: string): string {
+  return String(text || "")
+    .replace(/^QUYỀN CỦA[^\n]*/gim, "")
+    .replace(/^Được:\s*[^\n]*/gim, "")
+    .replace(/^Không:\s*[^\n]*/gim, "")
+    .replace(/^Cấm liệt kê[^\n]*/gim, "")
+    .replace(/Không có quyền:\s*[^\n]*/gi, "")
+    .replace(/Các khả năng sau đang tắt[^\n]*/gi, "")
+    .replace(/Chỉ được dùng các khả năng đã cấp:[^\n]*/gi, "")
+    .replace(/Phải từ chối[^\n]*/gi, "")
+    .replace(/Lượt đầu của máy này trong chủ đề:[^\n]*/gi, "")
+    .replace(/Quyền mỗi máy đã nêu ở đầu chủ đề\.[^\n]*/gi, "")
+    .replace(/Quyền đã nêu ở đầu chủ đề\.[^\n]*/gi, "")
+    .replace(/Không yêu cầu agent khác làm việc[^\n]*/gi, "")
+    .replace(/Không yêu cầu máy khác làm việc[^\n]*/gi, "")
+    .replace(/Không giao việc nằm trong mục Cấm liệt kê[^\n]*/gi, "");
+}
+
 export class AccessDenied extends Error {
   readonly roles: AccessRole[];
 
@@ -344,7 +363,8 @@ export function deniedRoles(text: string, enabled: readonly string[] | undefined
   const allow = new Set(enabled ?? defaultAccess());
   const stripped = text.replace(/curl(?:\.exe)?\b[\s\S]{0,240}?127\.0\.0\.1:\d+\/relay-file\/[^\s"']+/gi, "");
   // Chat tự nhiên: gom khoảng trắng; không hạ Unicode (giữ dấu tiếng Việt cho regex).
-  const sample = mode === "request" ? stripped.replace(/\s+/g, " ").trim() : stripped;
+  // Request: bỏ thẻ quyền / câu từ chối quyền kẻo "Không: Xóa dữ liệu vĩnh viễn" bị hiểu là yêu cầu xóa.
+  const sample = mode === "request" ? stripAccessNoise(stripped).replace(/\s+/g, " ").trim() : stripped;
   if (!sample.trim()) return [];
   const shell = mode === "command" && /command_execution|shellToolCall|"command"\s*:|"cmd"\s*:|"name"\s*:\s*"(Bash|Shell|PowerShell|shell|bash)"/i.test(sample);
   const hits: AccessRole[] = [];
@@ -380,7 +400,12 @@ export function accessAnnounce(name: string, enabled: readonly string[] | null |
   const allow = new Set(enabled);
   const on = ACCESS_ROLES.filter((role) => allow.has(role.id)).map((role) => role.title);
   const off = ACCESS_ROLES.filter((role) => !allow.has(role.id)).map((role) => role.title);
-  return [`QUYỀN CỦA ${name}`, `Được: ${on.length ? on.join(", ") : "không có"}.`, `Không: ${off.length ? off.join(", ") : "không có"}.`].join("\n");
+  // Dùng "Cấm liệt kê" thay vì "Không:" sát nghĩa hành động — giảm khớp regex request.
+  return [
+    `QUYỀN CỦA ${name}`,
+    `Được: ${on.length ? on.join(", ") : "không có"}.`,
+    `Cấm liệt kê (không phải yêu cầu làm): ${off.length ? off.join(", ") : "không có"}.`,
+  ].join("\n");
 }
 
 export function accessPrompt(enabled: readonly string[] | null | undefined): string {
@@ -390,7 +415,9 @@ export function accessPrompt(enabled: readonly string[] | null | undefined): str
   const off = ACCESS_ROLES.filter((role) => !allow.has(role.id)).map((role) => role.title);
   return [
     on.length ? `Chỉ được dùng các khả năng đã cấp: ${on.join(", ")}.` : "Chưa được cấp khả năng nào.",
-    off.length ? `Không có quyền: ${off.join(", ")}. Phải từ chối, không được thực hiện bằng lệnh, tool, script hay cách gián tiếp.` : "",
+    off.length
+      ? `Các khả năng sau đang tắt (không được chủ động làm): ${off.join(", ")}. Chỉ từ chối khi bị yêu cầu cụ thể những việc đó; đừng nhắc lại danh sách này như nội dung trả lời.`
+      : "",
   ]
     .filter(Boolean)
     .join("\n");
