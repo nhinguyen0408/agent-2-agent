@@ -5,6 +5,8 @@ import { protocol } from "electron";
 import { previewKind, previewMime } from "../shared/preview";
 
 const allowed = new Set<string>();
+/** Thư mục cho xem mọi ảnh bên trong (sticker). */
+const imageRoots = new Set<string>();
 
 export function registerPreviewScheme(): void {
   protocol.registerSchemesAsPrivileged([
@@ -23,6 +25,10 @@ export function registerPreviewScheme(): void {
 
 export function allowPreview(filePath: string): void {
   allowed.add(path.resolve(filePath).toLowerCase());
+}
+
+export function allowPreviewRoot(dir: string): void {
+  imageRoots.add(path.resolve(dir));
 }
 
 export function attachPreviewProtocol(workDir: () => string): void {
@@ -83,6 +89,9 @@ function canPreview(resolved: string, workDir: string): boolean {
   }
   if (insideWork(resolved, workDir) || allowed.has(resolved.toLowerCase())) return true;
   if (previewKind(resolved) !== "image") return false;
+  for (const root of imageRoots) {
+    if (insideWork(resolved, root)) return true;
+  }
   const dir = path.dirname(resolved).toLowerCase();
   for (const item of allowed) {
     if (path.dirname(item).toLowerCase() === dir) return true;

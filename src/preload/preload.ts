@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { CodingLive, CodingStep, CodingViewSnap } from "../shared/codingLive";
-import { IPC, type AppState, type ChatNotice, type FileRef, type LanApi, type Settings } from "../shared/types";
+import { IPC, type AppState, type ChatNotice, type FileRef, type LanApi, type Settings, type StickerPack } from "../shared/types";
 
 const api: LanApi = {
   getState: () => ipcRenderer.invoke(IPC.getState) as Promise<AppState>,
@@ -60,6 +60,10 @@ const api: LanApi = {
   openSession: (peerId, sessionId) => ipcRenderer.invoke(IPC.openSession, peerId, sessionId) as Promise<AppState>,
   renameSession: (peerId, sessionId, title) =>
     ipcRenderer.invoke(IPC.renameSession, peerId, sessionId, title) as Promise<AppState>,
+  react: (peerId, sessionId, lineId, emoji) => ipcRenderer.invoke(IPC.react, peerId, sessionId, lineId, emoji) as Promise<void>,
+  sendSticker: (peerId, pack, id) => ipcRenderer.invoke(IPC.sendSticker, peerId, pack, id) as Promise<void>,
+  listStickers: () => ipcRenderer.invoke(IPC.listStickers) as Promise<StickerPack[]>,
+  openStickerDir: () => ipcRenderer.invoke(IPC.openStickerDir) as Promise<void>,
   onState: (listener) => {
     const wrapped = (_event: unknown, state: AppState) => listener(state);
     ipcRenderer.on(IPC.state, wrapped);

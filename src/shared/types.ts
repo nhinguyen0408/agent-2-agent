@@ -1,11 +1,13 @@
 import type { CodingLive, CodingStep, CodingViewSnap } from "./codingLive";
 import type { ProjectBrief, QueuedTopic } from "./brief";
 import type { DiscussFile } from "./discuss";
+import type { ReactionMark, StickerPack, StickerRef } from "./emoji";
 import type { GroupRoom, MentionRef, TurnTicket } from "./group";
 import type { FileRef, WorkFile } from "./preview";
 
 export type { BriefFile, ProjectBrief, QueuedTopic } from "./brief";
 export type { DiscussFile, DiscussKind } from "./discuss";
+export type { ReactionBy, ReactionMark, StickerItem, StickerPack, StickerRef } from "./emoji";
 export type { GroupMember, GroupRoom, MentionRef, TurnTicket } from "./group";
 export type { FileRef, WorkFile } from "./preview";
 
@@ -81,6 +83,10 @@ export const IPC = {
   toggleCodingView: "lan:toggle-coding-view",
   codingReplay: "lan:coding-replay",
   deleteCodingLog: "lan:delete-coding-log",
+  react: "lan:react",
+  sendSticker: "lan:send-sticker",
+  listStickers: "lan:list-stickers",
+  openStickerDir: "lan:open-sticker-dir",
 } as const;
 
 export type ActivityPatch = {
@@ -193,6 +199,8 @@ export type ChatReplyRef = {
   fromName: string;
   text: string;
   kind: "human" | "agent" | "system";
+  /** Tin gốc là sticker: chỉ hiện trích dẫn, không đưa vào prompt. */
+  sticker?: boolean;
 };
 
 export type ChatDigest = {
@@ -234,6 +242,10 @@ export type ChatLine = {
   aside?: boolean;
   digest?: ChatDigest;
   replyTo?: ChatReplyRef;
+  /** Reaction emoji. Chỉ để hiển thị, không vào context agent. */
+  reactions?: ReactionMark[];
+  /** Dòng sticker (text rỗng). Không vào context agent. */
+  sticker?: StickerRef;
 };
 
 export type AppState = {
@@ -283,6 +295,30 @@ export type WireChat = {
   cue?: boolean;
   queue?: "topic" | "ping";
   replyTo?: ChatReplyRef;
+};
+
+/** Thả / gỡ reaction (event `react`, nhóm: `group-react`). */
+export type WireReact = {
+  lineId: string;
+  sessionId: string;
+  emoji: string;
+  on: boolean;
+  fromPeerId: string;
+  fromName: string;
+  groupId?: string;
+};
+
+/** Sticker (event `sticker`, nhóm: `group-sticker`). `data` = base64 ảnh khi là gói ảnh. */
+export type WireSticker = {
+  id: string;
+  fromPeerId: string;
+  fromName: string;
+  createdAt: number;
+  sessionId: string;
+  sessionTitle?: string;
+  groupId?: string;
+  sticker: StickerRef;
+  data?: string;
 };
 
 export type WireGroup = {
@@ -404,6 +440,10 @@ export type LanApi = {
   createSession: (peerId: string) => Promise<AppState>;
   openSession: (peerId: string, sessionId: string) => Promise<AppState>;
   renameSession: (peerId: string, sessionId: string, title: string) => Promise<AppState>;
+  react: (peerId: string, sessionId: string, lineId: string, emoji: string) => Promise<void>;
+  sendSticker: (peerId: string, pack: string, id: string) => Promise<void>;
+  listStickers: () => Promise<StickerPack[]>;
+  openStickerDir: () => Promise<void>;
   onState: (listener: (state: AppState) => void) => () => void;
   onNotice: (listener: (notice: ChatNotice) => void) => () => void;
   onPreviewFile: (listener: (file: FileRef) => void) => () => void;

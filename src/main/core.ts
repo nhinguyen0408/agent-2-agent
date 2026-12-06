@@ -79,7 +79,9 @@ import type {
   WireDelta,
   WireGroup,
   WireGroupTurn,
+  WireReact,
   WireResume,
+  WireSticker,
 } from "../shared/types";
 import {
   DEFAULT_PORT,
@@ -99,6 +101,8 @@ import { CliSetup } from "./cliSetup";
 import { Discovery, lanIPv4, normalizeIp } from "./discovery";
 import { briefFolder, configuredSkillDir, fileNameFromHeader, formatBytes, MAX_FILE_BYTES, projectSkillRoots, readFileLimited, resolveInside, safeFileName, saveExact, saveReceivedFile, skillCatalog } from "./files";
 import { allowPreview } from "./preview";
+import { StickerShelf } from "./stickers";
+import { applyReaction, cleanStickerRef, isReactionEmoji, stickerLabel, type ReactionBy, type StickerPack } from "../shared/emoji";
 import { discussExcerpt, discussKind, isDiscussKind } from "../shared/discuss";
 import { fileRef, type FileRef } from "../shared/preview";
 import { bearer, listen, readBody, readJson, remoteIp, sendJson } from "./httpUtil";
@@ -192,6 +196,7 @@ export class AppCore {
   private scanTimer: NodeJS.Timeout | null = null;
   private cliTimer: NodeJS.Timeout | null = null;
   private readonly cliSetup: CliSetup;
+  private readonly stickers: StickerShelf;
   private saveTimer: NodeJS.Timeout | null = null;
   private pushTimer: NodeJS.Timeout | null = null;
   private scanning = false;
@@ -204,6 +209,7 @@ export class AppCore {
     this.sessionAutoAccept = sessionAutoAccept;
     this.store = new Store(profile);
     this.agents = new AgentHost(() => this.store.settings, path.dirname(this.store.file));
+    this.stickers = new StickerShelf(path.dirname(this.store.file), path.join(__dirname, "stickers"));
     this.noteClis(detectLocalClis(this.store.settings), false);
     this.cliSetup = new CliSetup({
       detect: (id) => detectCli(id, this.store.settings),
@@ -622,6 +628,161 @@ export class AppCore {
     }
   }
 
+  /** Danh sách gói sticker (dựng sẵn + thư mục ảnh). */
+  listStickers(): StickerPack[] {
+    return this.stickers.list();
+  }
+
+  stickerDir(): string {
+    return this.stickers.userDir;
+  }
+
+  /** Thả / gỡ reaction của mình trên một dòng. Chỉ hiển thị, không vào prompt agent. */
+  react(peerKey: string, sessionId: string, lineId: string, emoji: string): void {
+    if (!isReactionEmoji(emoji)) return;
+    const groupId = parseGroupKey(peerKey);
+    const room = groupId ? this.groupById(groupId) : undefined;
+    if (groupId && !room) return;
+    if (!(this.store.sessions[peerKey] ?? []).some((session) => session.id === sessionId)) return;
+    const line = this.findLine(sessionId, lineId);
+    if (!line || line.kind === "system" || line.pending) return;
+    const who: ReactionBy = { peerId: this.store.peerId, name: this.store.settings.name };
+    const on = !line.reactions?.some((mark) => mark.emoji === emoji && mark.by.some((item) => item.peerId === who.peerId));
+    this.setReaction(sessionId, line, emoji, who, on);
+    const wire: WireReact = { lineId, sessionId, emoji, on, fromPeerId: who.peerId, fromName: who.name };
+    if (room) {
+      wire.groupId = room.id;
+      this.relay(room, "group-react", wire);
+    } else {
+      this.sendTo(peerKey, "react", wire);
+    }
+  }
+
+  /** Gửi sticker. Dòng sticker có text rỗng, không gọi agent và không vào context. */
+  async sendSticker(peerKey: string, pack: string, id: string): Promise<void> {
+    const prepared = this.stickers.prepare(String(pack ?? ""), String(id ?? ""));
+    const groupId = parseGroupKey(peerKey);
+    const room = groupId ? this.roomFromKey(peerKey) : undefined;
+    if (groupId && !room) return;
+    if (room && !this.groupReachable(room)) {
+      this.groupNote(room, "Cần nối với máy chủ nhóm trước khi gửi sticker.", false);
+      return;
+    }
+    if (!room && !this.isLinked(peerKey)) {
+      this.system(peerKey, "Chưa nối được máy kia, sticker chưa gửi.", undefined, false);
+      return;
+    }
+    const sessionId = room ? this.viewedGroupSession(room) : this.ensureSession(peerKey);
+    const line = this.makeLine(peerKey, this.store.peerId, this.store.settings.name, "human", "");
+    line.sticker = prepared.ref;
+    this.remember(line.id);
+    this.appendLine(sessionId, line);
+    const { path: _local, ...shared } = prepared.ref;
+    void _local;
+    const wire: WireSticker = {
+      id: line.id,
+      fromPeerId: line.fromPeerId,
+      fromName: line.fromName,
+      createdAt: line.createdAt,
+      sessionId,
+      sessionTitle: this.sessionTitle(sessionId),
+      sticker: shared,
+      data: prepared.data,
+    };
+    if (room) {
+      wire.groupId = room.id;
+      this.relay(room, "group-sticker", wire);
+    } else if (!this.sendTo(peerKey, "sticker", wire)) {
+      this.system(peerKey, "Chưa nối được máy kia, sticker chưa gửi.", undefined, false);
+    }
+  }
+
+  private setReaction(sessionId: string, line: ChatLine, emoji: string, who: ReactionBy, on: boolean): void {
+    const next = applyReaction(line.reactions, emoji, who, on);
+    if (next) line.reactions = next;
+    else delete line.reactions;
+    this.store.markTranscriptDirty(sessionId);
+    this.pushNow();
+    this.scheduleSave();
+  }
+
+  private reactWho(body: WireReact): ReactionBy {
+    return {
+      peerId: String(body.fromPeerId),
+      name: String(body.fromName ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "Máy",
+    };
+  }
+
+  private onWireReact(peerId: string, body: WireReact): void {
+    if (!body || body.fromPeerId !== peerId || !isReactionEmoji(body.emoji)) return;
+    const sessionId = String(body.sessionId ?? "");
+    if (!(this.store.sessions[peerId] ?? []).some((session) => session.id === sessionId)) return;
+    const line = this.findLine(sessionId, String(body.lineId ?? ""));
+    if (!line || line.kind === "system") return;
+    this.setReaction(sessionId, line, body.emoji, this.reactWho(body), Boolean(body.on));
+  }
+
+  private onGroupReact(socketPeer: string, body: WireReact): void {
+    const room = this.groupById(body?.groupId || "");
+    if (!room || !body || body.fromPeerId === this.store.peerId || !isReactionEmoji(body.emoji)) return;
+    if (!this.groupSocketOk(room, socketPeer, String(body.fromPeerId ?? ""))) return;
+    if (room.hostId === this.store.peerId && body.fromPeerId === socketPeer) this.relay(room, "group-react", body, socketPeer);
+    const sessionId = String(body.sessionId ?? "");
+    if (!(this.store.sessions[groupKey(room.id)] ?? []).some((session) => session.id === sessionId)) return;
+    const line = this.findLine(sessionId, String(body.lineId ?? ""));
+    if (!line || line.kind === "system") return;
+    this.setReaction(sessionId, line, body.emoji, this.reactWho(body), Boolean(body.on));
+  }
+
+  private stickerLine(msg: WireSticker): ChatLine | null {
+    const sticker = cleanStickerRef(msg.sticker);
+    if (!sticker || !msg.id || String(msg.id).length > 80) return null;
+    const local = this.stickers.receive(sticker, msg.data);
+    if (local) sticker.path = local;
+    const at = Number(msg.createdAt);
+    return {
+      id: String(msg.id),
+      fromPeerId: String(msg.fromPeerId),
+      fromName: String(msg.fromName ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "Máy",
+      kind: "human",
+      text: "",
+      pending: false,
+      createdAt: Number.isFinite(at) && at > 0 ? at : Date.now(),
+      sticker,
+    };
+  }
+
+  private onWireSticker(peerId: string, msg: WireSticker): void {
+    if (!msg?.id || msg.fromPeerId !== peerId || msg.fromPeerId === this.store.peerId) return;
+    if (this.seen.has(msg.id)) return;
+    const line = this.stickerLine(msg);
+    if (!line?.sticker) return;
+    this.remember(line.id);
+    const sessionId = msg.sessionId
+      ? this.adoptSession(peerId, msg.sessionId, msg.sessionTitle)
+      : this.replySessions.get(peerId) || this.ensureSession(peerId);
+    this.upsertLine(sessionId, line);
+    this.arrive(peerId, sessionId, line.fromName, stickerLabel(line.sticker));
+    this.pushNow();
+    this.scheduleSave();
+  }
+
+  private onGroupSticker(socketPeer: string, msg: WireSticker): void {
+    const room = this.groupById(msg?.groupId || "");
+    if (!room || !msg?.id || msg.fromPeerId === this.store.peerId) return;
+    if (!this.groupSocketOk(room, socketPeer, String(msg.fromPeerId ?? ""))) return;
+    if (this.seen.has(msg.id)) return;
+    const line = this.stickerLine(msg);
+    if (!line?.sticker) return;
+    this.remember(line.id);
+    if (room.hostId === this.store.peerId && msg.fromPeerId === socketPeer) this.relay(room, "group-sticker", msg, socketPeer);
+    const sessionId = this.adoptSession(groupKey(room.id), msg.sessionId || room.sessionId, msg.sessionTitle);
+    this.upsertLine(sessionId, line);
+    this.arrive(groupKey(room.id), sessionId, room.title, `${line.fromName}: ${stickerLabel(line.sticker)}`);
+    this.pushNow();
+    this.scheduleSave();
+  }
+
   async startDialogue(peerId: string, topic: string, replies: number): Promise<void> {
     const clean = topic.trim().slice(0, BRIEF_TOPIC_CAP);
     if (!clean) return;
@@ -880,6 +1041,14 @@ export class AppCore {
         if (!bound) return;
         this.onWireDelta(bound, msg);
       });
+      socket.on("react", (body: WireReact) => {
+        if (!bound || !this.isLinked(bound)) return;
+        this.onWireReact(bound, body);
+      });
+      socket.on("sticker", (msg: WireSticker) => {
+        if (!bound || !this.isLinked(bound)) return;
+        this.onWireSticker(bound, msg);
+      });
       socket.on("halt", () => {
         if (!bound) return;
         this.halt(bound, false);
@@ -1005,6 +1174,8 @@ export class AppCore {
     socket.on("session", (body: { id?: string; title?: string; createdAt?: number }) => this.onRemoteSession(peerId, body));
     socket.on("chat", (msg: WireChat) => void this.onWireChat(peerId, msg));
     socket.on("delta", (msg: WireDelta) => this.onWireDelta(peerId, msg));
+    socket.on("react", (body: WireReact) => this.onWireReact(peerId, body));
+    socket.on("sticker", (msg: WireSticker) => this.onWireSticker(peerId, msg));
     socket.on("halt", () => this.halt(peerId, false));
     socket.on("brief", (body: WireBrief) => this.onWireBrief(peerId, body));
     socket.on("resume", (body: WireResume) => this.onResume(peerId, body));
@@ -1997,7 +2168,7 @@ export class AppCore {
     const lines = this.store.transcripts[sessionId] ?? [];
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i];
-      if (line.pending || line.kind === "system" || line.aside) continue;
+      if (line.pending || line.kind === "system" || line.aside || line.sticker) continue;
       if (line.fromPeerId === self && line.kind === "agent") continue;
       return line;
     }
@@ -2051,7 +2222,8 @@ export class AppCore {
     if (opts?.focus) source = this.focusGroupLines(sessionId, source);
     const items: ModelTurn[] = [];
     for (const line of source) {
-      if (line.pending || line.kind === "system" || line.aside) continue;
+      // Sticker và reaction chỉ để người xem: không bao giờ vào context agent.
+      if (line.pending || line.kind === "system" || line.aside || line.sticker) continue;
       const text = this.turnText(line);
       if (!text.trim()) continue;
       if (line.kind === "human" && line.fromPeerId === this.store.peerId) {
@@ -2076,7 +2248,7 @@ export class AppCore {
   /** Nhóm lớn: giữ tin gần + tin @ mình + cụm quanh người vừa gọi. */
   private focusGroupLines(sessionId: string, lines: ChatLine[]): ChatLine[] {
     const self = this.store.peerId;
-    const useful = lines.filter((line) => !line.pending && line.kind !== "system" && !line.aside);
+    const useful = lines.filter((line) => !line.pending && line.kind !== "system" && !line.aside && !line.sticker);
     if (useful.length <= GROUP_FOCUS_RECENT) return useful;
     const keep = new Set<string>();
     for (const line of useful.slice(-GROUP_FOCUS_RECENT)) keep.add(line.id);
@@ -2098,7 +2270,7 @@ export class AppCore {
   }
 
   private turnText(line: ChatLine): string {
-    const quote = line.replyTo
+    const quote = line.replyTo && !line.replyTo.sticker
       ? `[Trả lời tin của ${line.replyTo.fromName}]: ${line.replyTo.text.replace(/\s+/g, " ").trim().slice(0, 400)}\n`
       : "";
     const note = line.attachment ? this.attachmentNote(line.attachment) : "";
@@ -2110,6 +2282,9 @@ export class AppCore {
     if (!id) return undefined;
     const source = this.findLine(sessionId, id);
     if (!source || source.aside || source.kind === "system") return undefined;
+    if (source.sticker) {
+      return { id: source.id, fromName: source.fromName, text: stickerLabel(source.sticker), kind: source.kind, sticker: true };
+    }
     const text = source.text.replace(/\s+/g, " ").trim().slice(0, 280);
     if (!text && !source.attachment) return undefined;
     const label = source.attachment ? `${text || source.attachment.name}`.trim() : text;
@@ -2123,7 +2298,7 @@ export class AppCore {
 
   private focusReply(sessionId: string): { fromName: string; text: string } | undefined {
     const caller = this.latestCaller(sessionId);
-    if (!caller?.replyTo) return undefined;
+    if (!caller?.replyTo || caller.replyTo.sticker) return undefined;
     const text = caller.replyTo.text.replace(/\s+/g, " ").trim();
     if (!text) return undefined;
     return { fromName: caller.replyTo.fromName, text };
@@ -3368,7 +3543,12 @@ export class AppCore {
   private upsertLine(sessionId: string, line: ChatLine): void {
     const list = this.store.ensureTranscript(sessionId);
     const index = list.findIndex((item) => item.id === line.id);
-    if (index >= 0) list[index] = line;
+    if (index >= 0) {
+      const prev = list[index];
+      if (prev.reactions && !line.reactions) line.reactions = prev.reactions;
+      if (prev.sticker && !line.sticker) line.sticker = prev.sticker;
+      list[index] = line;
+    }
     else list.push(line);
     while (list.length > MAX_LINES) list.shift();
     this.store.transcripts[sessionId] = list;
@@ -3878,6 +4058,14 @@ export class AppCore {
     socket.on("group-activity", (body: ActivityPatch) => {
       const id = peerId();
       if (id) this.onGroupActivity(id, body);
+    });
+    socket.on("group-react", (body: WireReact) => {
+      const id = peerId();
+      if (id) this.onGroupReact(id, body);
+    });
+    socket.on("group-sticker", (body: WireSticker) => {
+      const id = peerId();
+      if (id) this.onGroupSticker(id, body);
     });
   }
 
@@ -4657,7 +4845,7 @@ export class AppCore {
   private wireHistory(room: GroupRoom, sessionId: string): WireChat[] {
     const people = this.aliasList(room.members.map((member) => this.memberRecord(member)));
     return (this.store.transcripts[sessionId] ?? [])
-      .filter((line) => line.kind !== "system" && !line.aside)
+      .filter((line) => line.kind !== "system" && !line.aside && !line.sticker)
       .slice(-40)
       .map((line) => {
         const wire = this.toWire(line, sessionId);
@@ -5277,7 +5465,7 @@ function cleanReplyRef(raw: unknown): ChatReplyRef | undefined {
   const text = String(row.text ?? "").replace(/\s+/g, " ").trim().slice(0, 280);
   const kind = row.kind === "agent" || row.kind === "system" || row.kind === "human" ? row.kind : "human";
   if (!id || id.length > 80 || !fromName || !text) return undefined;
-  return { id, fromName, text, kind };
+  return row.sticker === true ? { id, fromName, text, kind, sticker: true } : { id, fromName, text, kind };
 }
 
 function withDigestTitle(text: string, title: string): string {

@@ -490,6 +490,18 @@ if (!gotLock) {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.renameSession(String(peerId), String(sessionId), String(title ?? ""));
       });
+      expose(IPC.react, (_event, peerId: string, sessionId: string, lineId: string, emoji: string) => {
+        core?.react(String(peerId ?? ""), String(sessionId ?? ""), String(lineId ?? ""), String(emoji ?? ""));
+      });
+      expose(IPC.sendSticker, (_event, peerId: string, pack: string, id: string) =>
+        core?.sendSticker(String(peerId ?? ""), String(pack ?? ""), String(id ?? "")),
+      );
+      expose(IPC.listStickers, () => core?.listStickers() ?? []);
+      expose(IPC.openStickerDir, async () => {
+        if (!core) return;
+        const error = await shell.openPath(core.stickerDir());
+        if (error) throw new Error(`Không mở được thư mục sticker: ${error}`);
+      });
       expose(IPC.listWorkFiles, async (_event, dir: string, root?: string) => {
         if (typeof dir !== "string" || !dir.trim()) return { found: false, files: [] };
         const base = path.resolve(typeof root === "string" && root.trim() ? root : dir);

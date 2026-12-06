@@ -6,6 +6,16 @@ import { REPLY_WAIT_MS, cliClientLabel, providerLabel } from "../shared/types";
 import { fileRef, type PreviewKind } from "../shared/preview";
 import { ACCESS_LEVELS, ACCESS_ROLES, defaultAccess } from "../shared/access";
 import { previewSrc, renderMarkdownHtml, renderPreview } from "./previewView";
+import {
+  BUILTIN_PACKS,
+  EMOJI_GROUPS,
+  REACTION_QUICK,
+  builtinSticker,
+  cleanReactions,
+  isReactionEmoji,
+  type StickerPack,
+  type StickerRef,
+} from "../shared/emoji";
 
 declare global {
   interface Window {
@@ -52,6 +62,10 @@ declare global {
       createSession: (peerId: string) => Promise<AppState>;
       openSession: (peerId: string, sessionId: string) => Promise<AppState>;
       renameSession: (peerId: string, sessionId: string, title: string) => Promise<AppState>;
+      react: (peerId: string, sessionId: string, lineId: string, emoji: string) => Promise<void>;
+      sendSticker: (peerId: string, pack: string, id: string) => Promise<void>;
+      listStickers: () => Promise<StickerPack[]>;
+      openStickerDir: () => Promise<void>;
       stop: (peerId: string) => Promise<void>;
       pickCwd: () => Promise<string | null>;
       rescanClis: () => Promise<AppState>;
@@ -324,6 +338,7 @@ function boot(host: HTMLElement): void {
           </div>
           <form id="composer" class="composer">
             <div id="mention-pop" class="mention-pop" hidden></div>
+            <div id="emoji-pop" class="emoji-pop" hidden></div>
             <div id="reply-chip" class="reply-chip" hidden>
               <div class="reply-chip-main">
                 <strong id="reply-chip-name"></strong>
@@ -347,6 +362,7 @@ function boot(host: HTMLElement): void {
             </div>
             <div class="composer-actions">
               ${iconButton("attach", "paperclip", "Đính kèm txt, Markdown, ảnh, PDF, Word hoặc Excel")}
+              ${iconButton("emoji", "smile", "Emoji và sticker")}
               ${iconButton("send-file", "file", "Gửi file sang máy kia")}
               ${iconButton("open-preview", "eye", "Mở cửa sổ xem file")}
               ${iconButton("copy-session", "copy", "Chép session ID")}
@@ -366,6 +382,7 @@ function boot(host: HTMLElement): void {
       </section>
     </div>
     <div id="tip" class="tip" hidden></div>
+    <div id="react-pop" class="react-pop" hidden></div>
     <div id="toast" class="toast" hidden></div>
     <div id="skill-pop" class="skill-pop" hidden>
       <div class="skill-card" role="dialog" aria-modal="true" aria-labelledby="skill-title">
@@ -2613,6 +2630,327 @@ function boot(host: HTMLElement): void {
   });
   must<HTMLButtonElement>("#reply-chip-clear").addEventListener("click", () => clearReply());
 
+  // ===== Emoji, sticker, reaction (chỉ để hiển thị, không vào context agent) =====
+  const emojiPop = must<HTMLElement>("#emoji-pop");
+  const reactPop = must<HTMLElement>("#react-pop");
+  const RECENT_EMOJI_KEY = "lan-agents.recent-emoji";
+  let emojiTab: "emoji" | "sticker" = "emoji";
+  let emojiGroup = "recent";
+  let stickerPackId = "emoji";
+  let stickerPacks: StickerPack[] = BUILTIN_PACKS;
+  /** Đặt khi bảng emoji đang mở để chọn reaction cho một dòng. */
+  let reactLineId = "";
+  let reactQuickLineId = "";
+
+  function recentEmoji(): string[] {
+    try {
+      const raw: unknown = JSON.parse(localStorage.getItem(RECENT_EMOJI_KEY) || "[]");
+      return Array.isArray(raw) ? raw.filter(isReactionEmoji).slice(0, 24) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function noteEmoji(emoji: string): void {
+    if (!isReactionEmoji(emoji)) return;
+    const list = [emoji, ...recentEmoji().filter((item) => item !== emoji)].slice(0, 24);
+    try {
+      localStorage.setItem(RECENT_EMOJI_KEY, JSON.stringify(list));
+    } catch {
+      /* bỏ qua */
+    }
+  }
+
+  function reloadStickers(): Promise<void> {
+    return window.lan.listStickers().then(
+      (packs) => {
+        stickerPacks = packs.length ? packs : BUILTIN_PACKS;
+        if (!stickerPacks.some((pack) => pack.id === stickerPackId)) stickerPackId = stickerPacks[0]?.id || "emoji";
+        if (!emojiPop.hidden) paintEmojiPop();
+      },
+      (err: unknown) => flash(messageOf(err)),
+    );
+  }
+
+  function emojiButton(emoji: string): HTMLButtonElement {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "emoji-cell";
+    button.dataset.emoji = emoji;
+    button.textContent = emoji;
+    return button;
+  }
+
+  function paintEmojiPop(): void {
+    const reacting = Boolean(reactLineId);
+    const tab = reacting ? "emoji" : emojiTab;
+    const head = document.createElement("div");
+    head.className = "emoji-head";
+    if (reacting) {
+      const title = document.createElement("strong");
+      title.textContent = "Chọn reaction";
+      head.append(title);
+    } else {
+      for (const [id, label] of [["emoji", "Emoji"], ["sticker", "Sticker"]] as const) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `emoji-tab${tab === id ? " on" : ""}`;
+        button.dataset.emojiTab = id;
+        button.textContent = label;
+        head.append(button);
+      }
+    }
+    const spacer = document.createElement("span");
+    spacer.className = "spacer";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "icon-btn emoji-close";
+    close.dataset.emojiClose = "1";
+    close.setAttribute("aria-label", "Đóng");
+    close.innerHTML = icon("x");
+    head.append(spacer, close);
+
+    const nav = document.createElement("div");
+    nav.className = "emoji-nav";
+    const grid = document.createElement("div");
+    const foot = document.createElement("div");
+    foot.className = "emoji-foot";
+    if (tab === "emoji") {
+      const recent = recentEmoji();
+      const groups = [{ id: "recent", title: "Gần đây", icon: "🕘", items: recent }, ...EMOJI_GROUPS];
+      if (emojiGroup === "recent" && !recent.length) emojiGroup = EMOJI_GROUPS[0].id;
+      for (const group of groups) {
+        if (group.id === "recent" && !group.items.length) continue;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `emoji-nav-btn${group.id === emojiGroup ? " on" : ""}`;
+        button.dataset.emojiGroup = group.id;
+        button.dataset.tip = group.title;
+        button.textContent = group.icon;
+        nav.append(button);
+      }
+      const current = groups.find((group) => group.id === emojiGroup) ?? groups[1];
+      grid.className = "emoji-grid";
+      grid.append(...current.items.map(emojiButton));
+      foot.textContent = reacting ? "Reaction chỉ hiển thị, không gửi cho agent." : "Bấm để chèn vào tin nhắn.";
+    } else {
+      for (const pack of stickerPacks) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `emoji-nav-btn pack${pack.id === stickerPackId ? " on" : ""}`;
+        button.dataset.stickerPack = pack.id;
+        button.textContent = pack.title;
+        nav.append(button);
+      }
+      const pack = stickerPacks.find((item) => item.id === stickerPackId) ?? stickerPacks[0];
+      grid.className = `sticker-grid ${pack?.kind ?? "emoji"}`;
+      for (const item of pack?.items ?? []) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "sticker-cell";
+        button.dataset.stickerId = item.id;
+        button.dataset.tip = item.label;
+        if (pack.kind === "image" && item.path) {
+          const img = document.createElement("img");
+          img.src = previewSrc(item.path);
+          img.alt = item.label;
+          img.loading = "lazy";
+          img.draggable = false;
+          button.append(img);
+        } else if (pack.kind === "word") {
+          button.innerHTML = `<span class="sticker-word-emoji">${escapeHtml(item.emoji || "")}</span><span class="sticker-word-text">${escapeHtml(item.label)}</span>`;
+        } else {
+          button.textContent = item.emoji || item.label;
+        }
+        grid.append(button);
+      }
+      const hint = document.createElement("span");
+      hint.textContent = "Sticker không đưa vào context của agent.";
+      const dir = document.createElement("button");
+      dir.type = "button";
+      dir.className = "pill-btn";
+      dir.dataset.stickerDir = "1";
+      dir.innerHTML = `${icon("folder")} Thư mục sticker`;
+      const reload = document.createElement("button");
+      reload.type = "button";
+      reload.className = "icon-btn";
+      reload.dataset.stickerReload = "1";
+      reload.dataset.tip = "Tải lại danh sách sticker";
+      reload.setAttribute("aria-label", "Tải lại danh sách sticker");
+      reload.innerHTML = icon("refresh");
+      foot.append(hint, dir, reload);
+    }
+    emojiPop.replaceChildren(head, nav, grid, foot);
+  }
+
+  function openEmojiPop(lineId = ""): void {
+    reactLineId = lineId;
+    reactPop.hidden = true;
+    must<HTMLElement>("#mention-pop").hidden = true;
+    emojiPop.classList.toggle("reacting", Boolean(lineId));
+    paintEmojiPop();
+    emojiPop.hidden = false;
+  }
+
+  function closeEmojiPop(): void {
+    emojiPop.hidden = true;
+    reactLineId = "";
+  }
+
+  function insertEmoji(emoji: string): void {
+    const start = draft.selectionStart ?? draft.value.length;
+    const end = draft.selectionEnd ?? start;
+    draft.value = `${draft.value.slice(0, start)}${emoji}${draft.value.slice(end)}`;
+    const pos = start + emoji.length;
+    if (!draft.disabled) draft.focus();
+    draft.setSelectionRange(pos, pos);
+    noteEmoji(emoji);
+    noteTyping(true);
+  }
+
+  function reactTo(lineId: string, emoji: string): void {
+    if (!state || !active || !lineId) return;
+    const peerId = active;
+    const sessionId = state.openSession[peerId] || "";
+    if (!sessionId) return;
+    noteEmoji(emoji);
+    void guard(() => window.lan.react(peerId, sessionId, lineId, emoji));
+  }
+
+  function openReactQuick(lineId: string, anchor: HTMLElement): void {
+    reactQuickLineId = lineId;
+    closeEmojiPop();
+    const quick = REACTION_QUICK.map((emoji) => {
+      const button = emojiButton(emoji);
+      button.className = "react-quick";
+      return button;
+    });
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "react-quick more";
+    more.dataset.reactMore = "1";
+    more.dataset.tip = "Emoji khác";
+    more.setAttribute("aria-label", "Emoji khác");
+    more.innerHTML = icon("plus");
+    reactPop.replaceChildren(...quick, more);
+    reactPop.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const box = reactPop.getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.left + rect.width / 2 - box.width / 2, window.innerWidth - box.width - 8));
+    const top = rect.top - box.height - 8 > 8 ? rect.top - box.height - 8 : rect.bottom + 8;
+    reactPop.style.left = `${left}px`;
+    reactPop.style.top = `${top}px`;
+  }
+
+  must<HTMLButtonElement>("#emoji").addEventListener("click", () => {
+    if (!emojiPop.hidden && !reactLineId) {
+      closeEmojiPop();
+      return;
+    }
+    openEmojiPop();
+    if (emojiTab === "sticker") void reloadStickers();
+  });
+
+  emojiPop.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const tab = target.closest<HTMLElement>("[data-emoji-tab]");
+    if (tab?.dataset.emojiTab) {
+      emojiTab = tab.dataset.emojiTab === "sticker" ? "sticker" : "emoji";
+      paintEmojiPop();
+      if (emojiTab === "sticker") void reloadStickers();
+      return;
+    }
+    if (target.closest("[data-emoji-close]")) {
+      closeEmojiPop();
+      return;
+    }
+    const group = target.closest<HTMLElement>("[data-emoji-group]");
+    if (group?.dataset.emojiGroup) {
+      emojiGroup = group.dataset.emojiGroup;
+      paintEmojiPop();
+      return;
+    }
+    const cell = target.closest<HTMLElement>("[data-emoji]");
+    if (cell?.dataset.emoji) {
+      if (reactLineId) {
+        reactTo(reactLineId, cell.dataset.emoji);
+        closeEmojiPop();
+      } else {
+        insertEmoji(cell.dataset.emoji);
+      }
+      return;
+    }
+    const pack = target.closest<HTMLElement>("[data-sticker-pack]");
+    if (pack?.dataset.stickerPack) {
+      stickerPackId = pack.dataset.stickerPack;
+      paintEmojiPop();
+      return;
+    }
+    const sticker = target.closest<HTMLElement>("[data-sticker-id]");
+    if (sticker?.dataset.stickerId && active) {
+      const peerId = active;
+      const packId = stickerPackId;
+      const id = sticker.dataset.stickerId;
+      closeEmojiPop();
+      void guard(() => window.lan.sendSticker(peerId, packId, id));
+      return;
+    }
+    if (target.closest("[data-sticker-dir]")) {
+      void guard(() => window.lan.openStickerDir());
+      return;
+    }
+    if (target.closest("[data-sticker-reload]")) void reloadStickers();
+  });
+
+  reactPop.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const lineId = reactQuickLineId;
+    if (target.closest("[data-react-more]")) {
+      reactPop.hidden = true;
+      openEmojiPop(lineId);
+      return;
+    }
+    const cell = target.closest<HTMLElement>("[data-emoji]");
+    if (!cell?.dataset.emoji) return;
+    reactPop.hidden = true;
+    reactTo(lineId, cell.dataset.emoji);
+  });
+
+  messagesEl.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const open = target.closest<HTMLElement>("[data-react-open]");
+    if (open?.dataset.reactOpen) {
+      event.preventDefault();
+      if (!reactPop.hidden && reactQuickLineId === open.dataset.reactOpen) {
+        reactPop.hidden = true;
+        return;
+      }
+      openReactQuick(open.dataset.reactOpen, open);
+      return;
+    }
+    const chip = target.closest<HTMLElement>("[data-react-chip]");
+    if (chip?.dataset.reactChip && chip.dataset.emoji) {
+      event.preventDefault();
+      reactTo(chip.dataset.reactChip, chip.dataset.emoji);
+    }
+  });
+
+  document.addEventListener("pointerdown", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (!emojiPop.hidden && !target.closest("#emoji-pop") && !target.closest("#emoji") && !target.closest("#react-pop")) closeEmojiPop();
+    if (!reactPop.hidden && !target.closest("#react-pop") && !target.closest("[data-react-open]")) reactPop.hidden = true;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!reactPop.hidden) reactPop.hidden = true;
+    if (!emojiPop.hidden) closeEmojiPop();
+  });
+  messagesEl.addEventListener("scroll", () => {
+    reactPop.hidden = true;
+  });
+  void reloadStickers();
+
   messagesEl.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
     const pick = target.closest<HTMLElement>("[data-pick]");
@@ -3220,6 +3558,7 @@ function paintMessages(host: HTMLElement, lines: ChatLine[], selfId: string, sti
     }
     article.classList.toggle("picked", selected.has(line.id));
     article.classList.toggle("continued", !digest && continuesSender(lines[index - 1], line));
+    if (!digest) syncReactions(article, line, selfId);
     syncCodingLog(article, line);
     const anchor: ChildNode | null = previous ? previous.nextSibling : host.firstChild;
     if (article !== anchor) host.insertBefore(article, anchor);
@@ -3339,7 +3678,11 @@ function renderLine(line: ChatLine, selfId: string): HTMLElement {
   const bubble = document.createElement("div");
   bubble.className = "line-bubble";
   if (line.replyTo) bubble.append(renderQuote(line.replyTo));
-  if (line.kind === "agent") {
+  if (line.sticker) {
+    article.classList.add("sticker-line");
+    bubble.classList.add("sticker-bubble");
+    bubble.append(renderSticker(line.sticker));
+  } else if (line.kind === "agent") {
     const box = document.createElement("div");
     box.className = "preview preview-markdown agent-md";
     const body = document.createElement("article");
@@ -3363,6 +3706,7 @@ function renderLine(line: ChatLine, selfId: string): HTMLElement {
   main.append(bubble);
   if (line.kind !== "system") main.append(renderLineTools(line));
   article.append(main);
+  syncReactions(article, line, selfId);
   if (line.attachment) {
     const note = document.createElement("p");
     note.className = "attach-note";
@@ -3467,8 +3811,91 @@ function renderLineTools(line: ChatLine): HTMLElement {
   pick.dataset.tip = "Chọn để tổng hợp";
   pick.setAttribute("aria-label", "Chọn để tổng hợp");
   pick.innerHTML = icon("check");
-  tools.append(reply, pick);
+  const react = document.createElement("button");
+  react.type = "button";
+  react.className = "line-tool line-react";
+  react.dataset.reactOpen = line.id;
+  react.dataset.tip = "Thả cảm xúc";
+  react.setAttribute("aria-label", "Thả cảm xúc");
+  react.innerHTML = icon("smile");
+  if (line.pending) react.disabled = true;
+  tools.append(react, reply, pick);
   return tools;
+}
+
+function renderSticker(sticker: StickerRef): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "sticker";
+  box.dataset.tip = sticker.label;
+  const builtin = builtinSticker(sticker.pack, sticker.id);
+  if (builtin?.emoji && sticker.pack === "word") {
+    box.classList.add("sticker-word");
+    const face = document.createElement("span");
+    face.className = "sticker-word-emoji";
+    face.textContent = builtin.emoji;
+    const text = document.createElement("span");
+    text.className = "sticker-word-text";
+    text.textContent = builtin.label;
+    box.append(face, text);
+  } else if (builtin?.emoji) {
+    box.classList.add("sticker-emoji");
+    box.textContent = builtin.emoji;
+  } else if (sticker.path) {
+    box.classList.add("sticker-image");
+    const img = document.createElement("img");
+    img.src = previewSrc(sticker.path);
+    img.alt = sticker.label;
+    img.draggable = false;
+    img.addEventListener("error", () => {
+      box.classList.add("sticker-missing");
+      box.textContent = `🖼️ ${sticker.label}`;
+    }, { once: true });
+    box.append(img);
+  } else {
+    box.classList.add("sticker-missing");
+    box.textContent = `🖼️ ${sticker.label}`;
+  }
+  return box;
+}
+
+function syncReactions(article: HTMLElement, line: ChatLine, selfId: string): void {
+  const marks = line.kind === "system" ? undefined : cleanReactions(line.reactions);
+  let row = article.querySelector<HTMLElement>(":scope > .reactions");
+  if (!marks) {
+    row?.remove();
+    return;
+  }
+  const key = `${selfId}|${JSON.stringify(marks)}`;
+  if (row?.dataset.key === key) return;
+  if (!row) {
+    row = document.createElement("div");
+    row.className = "reactions";
+    const main = article.querySelector(":scope > .line-main");
+    if (main) main.after(row);
+    else article.append(row);
+  }
+  row.dataset.key = key;
+  row.replaceChildren(
+    ...marks.map((mark) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `reaction-chip${mark.by.some((item) => item.peerId === selfId) ? " mine" : ""}`;
+      chip.dataset.reactChip = line.id;
+      chip.dataset.emoji = mark.emoji;
+      const names = mark.by.map((item) => (item.peerId === selfId ? "Bạn" : item.name));
+      const shown = names.slice(0, 8).join(", ");
+      chip.dataset.tip = names.length > 8 ? `${shown} và ${names.length - 8} người khác` : shown;
+      chip.setAttribute("aria-label", `${mark.emoji} ${mark.by.length}: ${chip.dataset.tip}`);
+      const face = document.createElement("span");
+      face.className = "reaction-emoji";
+      face.textContent = mark.emoji;
+      const count = document.createElement("span");
+      count.className = "reaction-count";
+      count.textContent = String(mark.by.length);
+      chip.append(face, count);
+      return chip;
+    }),
+  );
 }
 
 function plainHtml(line: ChatLine): { key: string; html: string } {
@@ -3920,6 +4347,7 @@ function iconSprite(): string {
     item("info", `<circle cx="12" cy="12" r="8"/><path d="M12 11.2v5"/><path d="M12 8h.01"/>`),
     item("more", `<circle cx="6" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.15" fill="currentColor" stroke="none"/>`),
     item("reply", `<path fill="currentColor" stroke="none" d="M5.6 16.8h3.4L11.2 11V6.6H5.6V11h3.3zm8.2 0h3.4L19.4 11V6.6h-5.6V11h3.3z"/>`),
+    item("smile", `<circle cx="12" cy="12" r="8"/><path d="M8.8 14.2c.8 1 1.9 1.6 3.2 1.6s2.4-.6 3.2-1.6"/><circle cx="9.3" cy="10" r=".9" fill="currentColor" stroke="none"/><circle cx="14.7" cy="10" r=".9" fill="currentColor" stroke="none"/>`),
     item("todo", `<rect x="5" y="4.5" width="14" height="15" rx="2"/><path d="M8 9h8M8 12.5h8M8 16h5"/><path d="M8.2 9.1l1.2 1.2 2.2-2.4"/>`),
   ].join("")}</svg>`;
 }
