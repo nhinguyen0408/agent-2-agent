@@ -465,6 +465,36 @@ label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 12px; co
 
 .tool strong.miss { color: var(--muted); font-weight: 600; }
 
+.tool { align-items: center; }
+
+.tool-side { display: inline-flex; align-items: center; gap: 6px; }
+
+.tool-btn { border: 1px solid var(--line); background: var(--card); color: var(--accent); border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; cursor: pointer; }
+
+.tool-btn:hover { background: var(--accent); color: var(--ink); }
+
+.tool-job { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; margin: -2px 0 4px; border-radius: 8px; background: var(--card); border: 1px solid var(--line); font-size: 11px; }
+
+.tool-job.error { background: var(--warn-bg); color: var(--warn); }
+
+.tool-job-head { display: flex; justify-content: space-between; gap: 8px; }
+
+.tool-job-head span { min-width: 0; overflow-wrap: anywhere; }
+
+.tool-bar { height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
+
+.tool-bar i { display: block; height: 100%; background: var(--accent); transition: width 0.4s ease; }
+
+.tool-job.done .tool-bar i { background: var(--ok); }
+
+.tool-link { color: var(--accent); }
+
+.tool-code { display: flex; gap: 6px; }
+
+.tool-code input { flex: 1; min-width: 0; font-size: 11px; padding: 3px 6px; }
+
+.tool-job-actions { display: flex; gap: 6px; justify-content: flex-end; }
+
 .save-row { display: flex; align-items: center; gap: 6px; }
 
 #saved { color: var(--ok); font-size: 12px; }

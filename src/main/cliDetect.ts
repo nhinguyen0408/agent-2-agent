@@ -2,17 +2,32 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { CliReport, Settings } from "../shared/types";
+import type { CliId, CliReport, CliToolState, Settings } from "../shared/types";
 
 const TOKEN_MARK = /oauth|access_token|accessToken|refresh_token|refreshToken|claudeAiOauth/i;
 
-export function detectLocalClis(settings: Pick<Settings, "claudeCommand" | "cursorCommand" | "codexCommand" | "geminiCommand">): CliReport {
+type CliCommands = Pick<Settings, "claudeCommand" | "cursorCommand" | "codexCommand" | "geminiCommand">;
+
+export function detectLocalClis(settings: CliCommands): CliReport {
   return {
-    claude: detectOne("claude", "Claude CLI", uniqueNames(settings.claudeCommand, "claude"), claudeLoggedIn),
-    cursor: detectOne("cursor", "Cursor CLI", uniqueNames(settings.cursorCommand, "agent", "cursor-agent"), cursorLoggedIn),
-    codex: detectOne("codex", "Codex CLI", uniqueNames(settings.codexCommand, "codex"), codexLoggedIn),
-    gemini: detectOne("gemini", "Gemini CLI", uniqueNames(settings.geminiCommand, "gemini"), geminiLoggedIn),
+    claude: detectCli("claude", settings),
+    cursor: detectCli("cursor", settings),
+    codex: detectCli("codex", settings),
+    gemini: detectCli("gemini", settings),
   };
+}
+
+export function detectCli(id: CliId, settings: CliCommands): CliToolState {
+  switch (id) {
+    case "claude":
+      return detectOne("claude", "Claude CLI", uniqueNames(settings.claudeCommand, "claude"), claudeLoggedIn);
+    case "cursor":
+      return detectOne("cursor", "Cursor CLI", uniqueNames(settings.cursorCommand, "agent", "cursor-agent"), cursorLoggedIn);
+    case "codex":
+      return detectOne("codex", "Codex CLI", uniqueNames(settings.codexCommand, "codex"), codexLoggedIn);
+    case "gemini":
+      return detectOne("gemini", "Gemini CLI", uniqueNames(settings.geminiCommand, "gemini"), geminiLoggedIn);
+  }
 }
 
 export function installedCliList(report: CliReport): string {

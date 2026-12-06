@@ -790,10 +790,10 @@ function codingPace(input: ReplyInput): string {
   ].join("\n");
 }
 
-function launch(command: string, args: string[], cwd: string, stdinText?: string): ChildProcess {
+export function launch(command: string, args: string[], cwd: string, stdinText?: string, keepStdin = false): ChildProcess {
   const env = cliEnv();
   const file = cliLaunchFile(command);
-  const stdio = stdinText !== undefined ? (["pipe", "pipe", "pipe"] as const) : (["ignore", "pipe", "pipe"] as const);
+  const stdio = stdinText !== undefined || keepStdin ? (["pipe", "pipe", "pipe"] as const) : (["ignore", "pipe", "pipe"] as const);
   const cursor = cursorRuntime(file);
   if (cursor) env.CURSOR_INVOKED_AS = "agent";
   const runtime = cursor ?? scriptRuntime(file, env);
@@ -919,6 +919,8 @@ function cliEnv(): NodeJS.ProcessEnv {
     path.join(process.env.APPDATA || "", "npm"),
     path.join(os.homedir(), ".codex"),
     path.join(os.homedir(), ".gemini", "bin"),
+    // Node.js cài trong lúc app đang chạy (nút Cài đặt): PATH của app chưa có thư mục này.
+    path.join(process.env.ProgramFiles || "C:\\Program Files", "nodejs"),
   ].filter((dir) => dir && fs.existsSync(dir));
   const current = env.PATH || env.Path || "";
   const next = [...prefix, current].filter(Boolean).join(path.delimiter);
@@ -1050,7 +1052,7 @@ function quoteCmd(value: string): string {
   return `"${value.replace(/"/g, '""')}"`;
 }
 
-function killChild(child: ChildProcess): void {
+export function killChild(child: ChildProcess): void {
   if (child.killed || child.exitCode !== null) return;
   if (process.platform === "win32" && child.pid) {
     spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });

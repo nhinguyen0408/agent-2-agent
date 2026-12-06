@@ -457,6 +457,26 @@ if (!gotLock) {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.rescanClis();
       });
+      expose(IPC.cliInstall, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliInstall(String(id));
+      });
+      expose(IPC.cliLogin, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliLogin(String(id));
+      });
+      expose(IPC.cliCancel, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliCancel(String(id));
+      });
+      expose(IPC.cliTerminal, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliTerminal(String(id));
+      });
+      expose(IPC.cliInput, (_event, id: string, text: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliInput(String(id), String(text ?? ""));
+      });
       attachPreviewProtocol(() => core?.store.settings.workDir ?? "");
       expose(IPC.createSession, (_event, peerId: string) => {
         if (!core) throw new Error("App chưa sẵn sàng");

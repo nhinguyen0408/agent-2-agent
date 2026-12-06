@@ -1,7 +1,7 @@
 import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, TOPIC_QUEUE_MAX, resultText, type BriefFile, type ProjectBrief, type QueuedTopic } from "../shared/brief";
 import { mergeCodingStep, type CodingLive, type CodingStep, type CodingViewSnap } from "../shared/codingLive";
 import { CODING_ROLES, GROUP_BRIEF_MAX, GROUP_MAX, codingRoleLabel, groupBriefAllowed, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
-import type { AppState, ChatLine, ChatNotice, ChatReplyRef, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
+import type { AppState, ChatLine, ChatNotice, ChatReplyRef, CliId, CliJob, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
 import { REPLY_WAIT_MS, cliClientLabel, providerLabel } from "../shared/types";
 import { fileRef, type PreviewKind } from "../shared/preview";
 import { ACCESS_LEVELS, ACCESS_ROLES, defaultAccess } from "../shared/access";
@@ -55,6 +55,11 @@ declare global {
       stop: (peerId: string) => Promise<void>;
       pickCwd: () => Promise<string | null>;
       rescanClis: () => Promise<AppState>;
+      cliInstall: (id: CliId) => Promise<AppState>;
+      cliLogin: (id: CliId) => Promise<AppState>;
+      cliCancel: (id: CliId) => Promise<AppState>;
+      cliInput: (id: CliId, text: string) => Promise<AppState>;
+      cliTerminal: (id: CliId) => Promise<AppState>;
       activity: (peerId: string, patch: { typing?: boolean; replying?: boolean; sessionId?: string }) => Promise<void>;
       sendFile: (peerId: string) => Promise<string | null>;
       openPreview: () => Promise<FileRef | null>;
@@ -606,6 +611,28 @@ function boot(host: HTMLElement): void {
     });
   });
 
+  must<HTMLElement>("#tools").addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-cli-act]");
+    const id = button?.dataset.cli as CliId | undefined;
+    if (!button || !id) return;
+    const act = button.dataset.cliAct;
+    void guard(async () => {
+      if (act === "install") paint(await window.lan.cliInstall(id));
+      else if (act === "login") paint(await window.lan.cliLogin(id));
+      else if (act === "cancel") paint(await window.lan.cliCancel(id));
+      else if (act === "terminal") {
+        paint(await window.lan.cliTerminal(id));
+        flash("Đã mở cửa sổ CLI — đăng nhập xong bấm Kiểm tra lại CLI");
+      } else if (act === "code") {
+        const input = document.querySelector<HTMLInputElement>(`#cli-code-${id}`);
+        const text = input?.value.trim() ?? "";
+        if (!text) return;
+        paint(await window.lan.cliInput(id, text));
+        if (input) input.value = "";
+      }
+    });
+  });
+
   must<HTMLButtonElement>("#rescan").addEventListener("click", () => {
     void guard(async () => {
       const next = await window.lan.rescanClis();
@@ -1146,7 +1173,7 @@ function boot(host: HTMLElement): void {
       void window.lan.watch(active ?? "", watching);
     }
     fillSettings(next.settings);
-    paintTools(next.localClis);
+    paintTools(next.localClis, next.cliJobs);
     paintPeers(next);
     paintGroups(next);
     paintHistory(next);
@@ -3545,9 +3572,12 @@ function attachment(line: ChatLine): FileRef | null {
   return saved?.[1] ? fileRef(saved[1].trim()) : null;
 }
 
-function paintTools(report: CliReport | undefined): void {
+function paintTools(report: CliReport | undefined, jobs: CliJob[] = []): void {
   const box = document.querySelector<HTMLElement>("#tools");
   if (!box) return;
+  // Giữ chữ đang gõ trong ô mã đăng nhập qua các lần vẽ lại.
+  const focused = document.activeElement instanceof HTMLInputElement && box.contains(document.activeElement) ? document.activeElement.id : "";
+  const typed = new Map(Array.from(box.querySelectorAll<HTMLInputElement>("input")).map((input) => [input.id, input.value]));
   box.replaceChildren();
   const tools = report ? [report.claude, report.cursor, report.codex, report.gemini] : [];
   if (!tools.length) {
@@ -3563,9 +3593,82 @@ function paintTools(report: CliReport | undefined): void {
     state.className = tool.installed ? "ok" : "miss";
     state.textContent = toolStatus(tool);
     if (tool.path) state.title = tool.path;
-    row.append(name, state);
+    const job = jobs.find((item) => item.id === tool.id);
+    const side = document.createElement("span");
+    side.className = "tool-side";
+    side.append(state);
+    const busy = job?.status === "running";
+    if (!busy && !tool.installed) side.append(toolButton(tool.id, "install", "Cài đặt"));
+    else if (!busy && tool.loggedIn !== true) side.append(toolButton(tool.id, "login", "Đăng nhập"));
+    row.append(name, side);
     box.append(row);
+    if (job) box.append(jobBox(job, typed, focused));
   }
+  if (focused) document.querySelector<HTMLInputElement>(`#${focused}`)?.focus();
+}
+
+function toolButton(id: CliId, act: string, text: string, tip = ""): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "tool-btn";
+  button.dataset.cli = id;
+  button.dataset.cliAct = act;
+  button.textContent = text;
+  if (tip) button.title = tip;
+  return button;
+}
+
+function jobBox(job: CliJob, typed: Map<string, string>, focused: string): HTMLElement {
+  const box = document.createElement("div");
+  box.className = `tool-job ${job.status}`;
+  const head = document.createElement("div");
+  head.className = "tool-job-head";
+  const step = document.createElement("span");
+  const action = job.kind === "install" ? "Cài" : "Đăng nhập";
+  step.textContent = job.status === "error" ? `${action}: ${job.error || job.step}` : job.step;
+  const pct = document.createElement("strong");
+  pct.textContent = job.status === "error" ? "" : `${Math.floor(job.percent)}%`;
+  head.append(step, pct);
+  box.append(head);
+  if (job.status !== "error") {
+    const bar = document.createElement("div");
+    bar.className = "tool-bar";
+    const fill = document.createElement("i");
+    fill.style.width = `${Math.max(2, Math.min(100, job.percent))}%`;
+    bar.append(fill);
+    box.append(bar);
+  }
+  if (job.status === "running" && job.url) {
+    const link = document.createElement("a");
+    link.href = job.url;
+    link.target = "_blank";
+    link.rel = "noreferrer";
+    link.className = "tool-link";
+    link.textContent = "Mở trang đăng nhập trên trình duyệt";
+    link.title = job.url;
+    box.append(link);
+  }
+  if (job.status === "running" && job.askInput) {
+    const form = document.createElement("div");
+    form.className = "tool-code";
+    const input = document.createElement("input");
+    input.id = `cli-code-${job.id}`;
+    input.placeholder = "Dán mã từ trình duyệt";
+    input.spellcheck = false;
+    input.value = typed.get(input.id) ?? "";
+    form.append(input, toolButton(job.id, "code", "Gửi"));
+    box.append(form);
+    if (focused === input.id) queueMicrotask(() => input.focus());
+  }
+  const actions = document.createElement("div");
+  actions.className = "tool-job-actions";
+  if (job.status === "running") actions.append(toolButton(job.id, "cancel", "Huỷ"));
+  if (job.kind === "login" && job.status !== "done") {
+    actions.append(toolButton(job.id, "terminal", "Mở cửa sổ CLI", "Đăng nhập trong cửa sổ terminal thật nếu cách chạy nền không được"));
+  }
+  if (job.status === "error") actions.append(toolButton(job.id, "cancel", "Ẩn"));
+  if (actions.childElementCount) box.append(actions);
+  return box;
 }
 
 function toolStatus(tool: CliToolState): string {

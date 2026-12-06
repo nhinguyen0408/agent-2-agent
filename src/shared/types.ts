@@ -39,6 +39,11 @@ export const IPC = {
   stop: "lan:stop",
   pickCwd: "lan:pick-cwd",
   rescanClis: "lan:rescan-clis",
+  cliInstall: "lan:cli-install",
+  cliLogin: "lan:cli-login",
+  cliCancel: "lan:cli-cancel",
+  cliInput: "lan:cli-input",
+  cliTerminal: "lan:cli-terminal",
   activity: "lan:activity",
   sendFile: "lan:send-file",
   openPreview: "lan:open-preview",
@@ -122,12 +127,27 @@ export type LinkStatus =
   | "pending-out"
   | "connected";
 
+export type CliId = "claude" | "cursor" | "codex" | "gemini";
+
 export type CliToolState = {
-  id: "claude" | "cursor" | "codex" | "gemini";
+  id: CliId;
   label: string;
   installed: boolean;
   path: string | null;
   loggedIn: boolean | null;
+};
+
+/** Tác vụ cài/đăng nhập CLI chạy nền. percent ước lượng theo bước, dùng % thật khi bộ cài có in ra. */
+export type CliJob = {
+  id: CliId;
+  kind: "install" | "login";
+  status: "running" | "done" | "error";
+  percent: number;
+  step: string;
+  url: string | null;
+  askInput: boolean;
+  error: string;
+  startedAt: number;
 };
 
 export type CliReport = {
@@ -227,6 +247,7 @@ export type AppState = {
   };
   settings: Settings;
   localClis: CliReport;
+  cliJobs: CliJob[];
   activity: Record<string, PeerActivity>;
   peers: PeerView[];
   sessions: ChatSession[];
@@ -367,6 +388,11 @@ export type LanApi = {
   stop: (peerId: string) => Promise<void>;
   pickCwd: () => Promise<string | null>;
   rescanClis: () => Promise<AppState>;
+  cliInstall: (id: CliId) => Promise<AppState>;
+  cliLogin: (id: CliId) => Promise<AppState>;
+  cliCancel: (id: CliId) => Promise<AppState>;
+  cliInput: (id: CliId, text: string) => Promise<AppState>;
+  cliTerminal: (id: CliId) => Promise<AppState>;
   activity: (peerId: string, patch: ActivityPatch) => Promise<void>;
   sendFile: (peerId: string) => Promise<string | null>;
   openPreview: () => Promise<FileRef | null>;

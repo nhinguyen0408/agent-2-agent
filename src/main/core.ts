@@ -62,6 +62,7 @@ import type {
   ChatLine,
   ChatReplyRef,
   ChatSession,
+  CliId,
   CliReport,
   DiscussFile,
   HelloAck,
@@ -93,7 +94,8 @@ import { AccessDenied, deniedRoles, denialText, latestRequest } from "../shared/
 import { AgentHost, CliResumeUnsupported, CliSessionLost, type ModelTurn } from "./agents";
 import { CodingWatch, type CodingTrace } from "./codingTerm";
 import { parseCodingLog, type CodingLive, type CodingStep } from "../shared/codingLive";
-import { detectLocalClis, installedCliList, parseCliList } from "./cliDetect";
+import { detectCli, detectLocalClis, installedCliList, parseCliList } from "./cliDetect";
+import { CliSetup } from "./cliSetup";
 import { Discovery, lanIPv4, normalizeIp } from "./discovery";
 import { briefFolder, configuredSkillDir, fileNameFromHeader, formatBytes, MAX_FILE_BYTES, projectSkillRoots, readFileLimited, resolveInside, safeFileName, saveExact, saveReceivedFile, skillCatalog } from "./files";
 import { allowPreview } from "./preview";
@@ -189,6 +191,7 @@ export class AppCore {
   private sweepTimer: NodeJS.Timeout | null = null;
   private scanTimer: NodeJS.Timeout | null = null;
   private cliTimer: NodeJS.Timeout | null = null;
+  private readonly cliSetup: CliSetup;
   private saveTimer: NodeJS.Timeout | null = null;
   private pushTimer: NodeJS.Timeout | null = null;
   private scanning = false;
@@ -202,6 +205,12 @@ export class AppCore {
     this.store = new Store(profile);
     this.agents = new AgentHost(() => this.store.settings, path.dirname(this.store.file));
     this.noteClis(detectLocalClis(this.store.settings), false);
+    this.cliSetup = new CliSetup({
+      detect: (id) => detectCli(id, this.store.settings),
+      changed: () => this.push(),
+      settled: () => this.noteClis(detectLocalClis(this.store.settings), false),
+      log: (line) => this.log(line),
+    });
     for (const [peerId, trusted] of Object.entries(this.store.trusted)) {
       if (!trusted.host || !trusted.port) continue;
       this.endpoints.set(peerId, {
@@ -265,6 +274,7 @@ export class AppCore {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     if (this.scanTimer) clearInterval(this.scanTimer);
     if (this.cliTimer) clearInterval(this.cliTimer);
+    this.cliSetup.dispose();
     for (const timer of this.activityTimers.values()) clearTimeout(timer);
     this.activityTimers.clear();
     for (const timer of this.deltaTimers.values()) clearTimeout(timer);
@@ -332,6 +342,7 @@ export class AppCore {
       },
       settings: this.store.settings,
       localClis: this.localClis,
+      cliJobs: this.cliSetup.view(),
       activity: Object.fromEntries(this.activity),
       peers,
       sessions: Object.values(this.store.sessions).flat(),
@@ -414,6 +425,31 @@ export class AppCore {
 
   rescanClis(): AppState {
     this.noteClis(detectLocalClis(this.store.settings), true);
+    return this.snapshot();
+  }
+
+  cliInstall(id: string): AppState {
+    this.cliSetup.install(cliIdOf(id));
+    return this.snapshot();
+  }
+
+  cliLogin(id: string): AppState {
+    this.cliSetup.login(cliIdOf(id));
+    return this.snapshot();
+  }
+
+  cliCancel(id: string): AppState {
+    this.cliSetup.cancel(cliIdOf(id));
+    return this.snapshot();
+  }
+
+  cliInput(id: string, text: string): AppState {
+    this.cliSetup.input(cliIdOf(id), text.slice(0, 2000));
+    return this.snapshot();
+  }
+
+  cliTerminal(id: string): AppState {
+    this.cliSetup.openTerminal(cliIdOf(id));
     return this.snapshot();
   }
 
@@ -5323,6 +5359,11 @@ function cliIntro(provider: ProviderId): string {
 function basePort(profile: string): number {
   if (profile.toLowerCase() === "b") return DEFAULT_PORT + 10;
   return DEFAULT_PORT;
+}
+
+function cliIdOf(value: string): CliId {
+  if (value === "claude" || value === "cursor" || value === "codex" || value === "gemini") return value;
+  throw new Error("CLI không hợp lệ.");
 }
 
 function cliLine(report: CliReport): string {
