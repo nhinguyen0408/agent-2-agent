@@ -457,6 +457,26 @@ if (!gotLock) {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.rescanClis();
       });
+      expose(IPC.cliInstall, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliInstall(String(id));
+      });
+      expose(IPC.cliLogin, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliLogin(String(id));
+      });
+      expose(IPC.cliCancel, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliCancel(String(id));
+      });
+      expose(IPC.cliTerminal, (_event, id: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliTerminal(String(id));
+      });
+      expose(IPC.cliInput, (_event, id: string, text: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.cliInput(String(id), String(text ?? ""));
+      });
       attachPreviewProtocol(() => core?.store.settings.workDir ?? "");
       expose(IPC.createSession, (_event, peerId: string) => {
         if (!core) throw new Error("App chưa sẵn sàng");
@@ -469,6 +489,18 @@ if (!gotLock) {
       expose(IPC.renameSession, (_event, peerId: string, sessionId: string, title: string) => {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.renameSession(String(peerId), String(sessionId), String(title ?? ""));
+      });
+      expose(IPC.react, (_event, peerId: string, sessionId: string, lineId: string, emoji: string) => {
+        core?.react(String(peerId ?? ""), String(sessionId ?? ""), String(lineId ?? ""), String(emoji ?? ""));
+      });
+      expose(IPC.sendSticker, (_event, peerId: string, pack: string, id: string) =>
+        core?.sendSticker(String(peerId ?? ""), String(pack ?? ""), String(id ?? "")),
+      );
+      expose(IPC.listStickers, () => core?.listStickers() ?? []);
+      expose(IPC.openStickerDir, async () => {
+        if (!core) return;
+        const error = await shell.openPath(core.stickerDir());
+        if (error) throw new Error(`Không mở được thư mục sticker: ${error}`);
       });
       expose(IPC.listWorkFiles, async (_event, dir: string, root?: string) => {
         if (typeof dir !== "string" || !dir.trim()) return { found: false, files: [] };

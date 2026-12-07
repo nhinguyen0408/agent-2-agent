@@ -281,6 +281,16 @@ Lượt này không mở hội thoại hai agent. Phía gọi từ chính app ch
 
 `GET /identity` và `GET /peers` không cần token. Chúng phục vụ dò máy, không ghi vào chat.
 
+## Emoji, reaction và sticker
+
+Nút mặt cười cạnh nút đính kèm mở bảng **Emoji / Sticker**.
+
+- **Emoji**: bấm để chèn vào ô soạn tại con trỏ. Hàng "Gần đây" lưu tối đa 24 emoji trong `localStorage` của cửa sổ. Bộ emoji là Unicode, hiển thị bằng font hệ thống, không cần tải gì.
+- **Reaction**: rê chuột lên tin, bấm icon mặt cười để mở thanh 8 emoji nhanh, hoặc bấm `+` để chọn emoji khác. Bấm chip reaction dưới tin để bật hoặc tắt reaction của mình. Mỗi người có thể thả nhiều emoji khác nhau trên một tin. Tối đa 20 loại emoji mỗi tin và 100 người mỗi loại. Reaction lưu trong `ChatLine.reactions` và được đồng bộ bằng sự kiện `react` (nhóm: `group-react`, đi qua host). Không đồng bộ lại khi máy kia đang ngoại tuyến.
+- **Sticker**: bấm sticker là gửi luôn, không gọi agent. Có hai gói dựng sẵn: "Biểu cảm" (emoji cỡ lớn có hiệu ứng) và "Lời nhắn" (thẻ chữ tiếng Việt). Gói ảnh do người dùng thêm vào `userData/stickers/`: mỗi thư mục con là một gói, file để thẳng ở gốc vào gói "Của tôi". Nhận png/webp/gif/jpg/svg, mỗi file tối đa 400 KB. Gói đi kèm app đặt ở `assets/stickers/<gói>/` (build chép sang `dist/stickers`). Sticker ảnh gửi kèm base64 cùng sha1; máy nhận kiểm hash rồi lưu vào `userData/sticker-cache/<sha1>.<ext>`, nên không cần cài gói giống nhau.
+
+**Không vào context agent**: dòng sticker có `text` rỗng và trường `sticker`. `modelTurns`, `latestCaller`, `focusGroupLines` và lịch sử nhóm gửi cho thành viên mới đều bỏ dòng này. Khi trả lời một sticker, `replyTo.sticker = true` làm prompt bỏ dòng trích dẫn. Reaction không bao giờ nằm trong prompt.
+
 ## Dòng chat và nơi lưu
 
 Mỗi dòng (`ChatLine`) có `id`, máy gửi, tên hiển thị, loại, chữ, cờ `pending`, thời điểm, và có thể có file xem trước hoặc file đính kèm.
@@ -311,6 +321,8 @@ Chỉ socket đã qua `hello` và đang nối mới được xử lý `chat`. Bu
 | `activity` | `{ typing?, replying? }`. |
 | `aside` | Dòng hệ thống ngắn, tối đa 500 ký tự. HTTP trigger dùng sự kiện này. |
 | `group-phase` | Máy có vai báo host: xong pha song song, hết lượt, hoặc xin đổi contract. Xem [Chủ đề coding theo pha](#chủ-đề-coding-theo-pha). |
+| `react` | `WireReact`: `{ lineId, sessionId, emoji, on }`. Bật/tắt reaction của người gửi. |
+| `sticker` | `WireSticker`: dòng sticker, kèm `data` base64 khi là gói ảnh. Không gọi agent. |
 
 ## Giới hạn
 

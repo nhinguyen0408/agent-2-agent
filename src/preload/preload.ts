@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { CodingLive, CodingStep, CodingViewSnap } from "../shared/codingLive";
-import { IPC, type AppState, type ChatNotice, type FileRef, type LanApi, type Settings } from "../shared/types";
+import { IPC, type AppState, type ChatNotice, type FileRef, type LanApi, type Settings, type StickerPack } from "../shared/types";
 
 const api: LanApi = {
   getState: () => ipcRenderer.invoke(IPC.getState) as Promise<AppState>,
@@ -43,6 +43,11 @@ const api: LanApi = {
   stop: (peerId: string) => ipcRenderer.invoke(IPC.stop, peerId) as Promise<void>,
   pickCwd: () => ipcRenderer.invoke(IPC.pickCwd) as Promise<string | null>,
   rescanClis: () => ipcRenderer.invoke(IPC.rescanClis) as Promise<AppState>,
+  cliInstall: (id) => ipcRenderer.invoke(IPC.cliInstall, id) as Promise<AppState>,
+  cliLogin: (id) => ipcRenderer.invoke(IPC.cliLogin, id) as Promise<AppState>,
+  cliCancel: (id) => ipcRenderer.invoke(IPC.cliCancel, id) as Promise<AppState>,
+  cliInput: (id, text) => ipcRenderer.invoke(IPC.cliInput, id, text) as Promise<AppState>,
+  cliTerminal: (id) => ipcRenderer.invoke(IPC.cliTerminal, id) as Promise<AppState>,
   activity: (peerId, patch) => ipcRenderer.invoke(IPC.activity, peerId, patch) as Promise<void>,
   sendFile: (peerId) => ipcRenderer.invoke(IPC.sendFile, peerId) as Promise<string | null>,
   openPreview: () => ipcRenderer.invoke(IPC.openPreview),
@@ -55,6 +60,10 @@ const api: LanApi = {
   openSession: (peerId, sessionId) => ipcRenderer.invoke(IPC.openSession, peerId, sessionId) as Promise<AppState>,
   renameSession: (peerId, sessionId, title) =>
     ipcRenderer.invoke(IPC.renameSession, peerId, sessionId, title) as Promise<AppState>,
+  react: (peerId, sessionId, lineId, emoji) => ipcRenderer.invoke(IPC.react, peerId, sessionId, lineId, emoji) as Promise<void>,
+  sendSticker: (peerId, pack, id) => ipcRenderer.invoke(IPC.sendSticker, peerId, pack, id) as Promise<void>,
+  listStickers: () => ipcRenderer.invoke(IPC.listStickers) as Promise<StickerPack[]>,
+  openStickerDir: () => ipcRenderer.invoke(IPC.openStickerDir) as Promise<void>,
   onState: (listener) => {
     const wrapped = (_event: unknown, state: AppState) => listener(state);
     ipcRenderer.on(IPC.state, wrapped);

@@ -1,5 +1,5 @@
 import * as esbuild from "esbuild";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,6 +54,9 @@ export async function build() {
   copyFileSync(path.join(root, "src/renderer/preview.html"), path.join(root, "dist/preview.html"));
   copyFileSync(path.join(root, "src/renderer/coding.html"), path.join(root, "dist/coding.html"));
   copyFileSync(path.join(root, "src/renderer/styles.css"), path.join(root, "dist/styles.css"));
+  // Gói sticker ảnh đi kèm app: assets/stickers/<tên gói>/*.png|webp|gif → dist/stickers
+  const stickers = path.join(root, "assets/stickers");
+  if (existsSync(stickers)) cpSync(stickers, path.join(root, "dist/stickers"), { recursive: true });
 }
 
 const invoked = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
