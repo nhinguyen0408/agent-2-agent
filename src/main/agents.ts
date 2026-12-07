@@ -5,7 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { accessAnnounce, accessPrompt, AccessDenied, defaultAccess, deniedRoles, toolBlob } from "../shared/access";
-import { DECISION_END, DECISION_HEADING, DECISION_MARK } from "../shared/brief";
+import {
+  CONTRACT_AGREE_MARK,
+  CONTRACT_CHANGE_MARK,
+  CONTRACT_END_MARK,
+  CONTRACT_START_MARK,
+  DECISION_END,
+  DECISION_HEADING,
+  DECISION_MARK,
+  READ_DONE_MARK,
+  type PhaseStep,
+} from "../shared/brief";
 import { codingRoleDuty, type CodingRole } from "../shared/group";
 import type { ProviderId, Settings } from "../shared/types";
 import { cliLaunchFile, findExecutable } from "./cliDetect";
@@ -26,6 +36,8 @@ export type ReplyInput = {
   brief?: { topic: string; goal: string; turn: number; limit: number; last: boolean };
   coding?: boolean;
   codingRole?: CodingRole;
+  /** Chủ đề theo pha: pha hiện tại, lượt của máy này trong pha, file contract đã khoá. */
+  phase?: { step: PhaseStep; turn: number; budget: number; contractFile?: string };
   resultFile?: string;
   workDir?: string;
   confine?: boolean;
@@ -759,6 +771,7 @@ function briefLead(input: ReplyInput): string {
 }
 
 function briefTail(input: ReplyInput): string {
+  if (input.phase) return "";
   if (input.coding) {
     if (!input.brief?.last) return "";
     return "Lượt cuối: nếu xong thì bắt đầu bằng dòng KẾT QUẢ và ghi file chung; nếu chưa xong thì bắt đầu bằng dòng CẦN THÊM: N.";
@@ -773,9 +786,11 @@ function codingPace(input: ReplyInput): string {
   const duty = input.room
     ? codingRoleDuty(input.codingRole)
     : "Chế độ coding 1-1. Bạn và agent máy kia cùng làm chủ đề. Bạn chỉ sửa code trong thư mục làm việc của máy này, rồi mô tả phần đã làm và ảnh hưởng bằng Markdown.";
+  const decide = `Không dừng lại hỏi người. Khi phân vân (yêu cầu chưa rõ, có nhiều cách làm), tự chọn cách hợp lý nhất rồi ghi lại trong câu trả lời bằng khối: dòng ${DECISION_MARK}; mỗi điểm một mục "- Phân vân: …", kèm "Phương án: …", "Chọn: …", "Lý do: …"; kết thúc bằng dòng ${DECISION_END}.`;
+  if (input.phase) return [duty, decide, phaseGuide(input.phase)].join("\n");
   return [
     duty,
-    `Không dừng lại hỏi người. Khi phân vân (yêu cầu chưa rõ, có nhiều cách làm), tự chọn cách hợp lý nhất rồi ghi lại trong câu trả lời bằng khối: dòng ${DECISION_MARK}; mỗi điểm một mục "- Phân vân: …", kèm "Phương án: …", "Chọn: …", "Lý do: …"; kết thúc bằng dòng ${DECISION_END}.`,
+    decide,
     `File kết quả và khối KẾT QUẢ phải có mục "## ${DECISION_HEADING}": gom mọi điểm ${DECISION_MARK} của tất cả agent trong hội thoại, mỗi điểm ghi điểm phân vân, các phương án, đã chọn gì, lý do, ai chốt. Không có điểm nào thì ghi rõ là không có.`,
     file
       ? input.room
@@ -787,6 +802,42 @@ function codingPace(input: ReplyInput): string {
     last
       ? "Đây là lượt cuối của hạn mức. Nếu việc đã xong, bắt đầu bằng dòng KẾT QUẢ rồi ghi file chung. Nếu chưa xong, không viết KẾT QUẢ và không tạo file chung. Bắt đầu bằng đúng dòng CẦN THÊM: N, N là số nguyên lượt còn cần để hoàn thành, rồi nêu phần còn thiếu."
       : "Nếu toàn bộ việc đã xong ở lượt này, bắt đầu bằng dòng KẾT QUẢ và ghi file chung. Nếu chưa xong, mô tả ảnh hưởng bằng Markdown, đủ ý, không giới hạn số từ. Không viết KẾT QUẢ và không tạo file chung.",
+  ].join("\n");
+}
+
+function phaseGuide(phase: NonNullable<ReplyInput["phase"]>): string {
+  const last = phase.step !== "contract" && phase.turn >= phase.budget;
+  if (phase.step === "read") {
+    return [
+      "Chủ đề chạy theo pha. Pha 1/3 · Đọc tài liệu. Các agent có vai đang đọc cùng lúc, nên hội thoại có thể chưa có ý của agent khác.",
+      "Đọc kỹ chủ đề, kết quả mong muốn và mọi file trong hồ sơ. Viết theo vai của bạn: ý hiểu yêu cầu, phần việc của vai mình, phụ thuộc với vai khác, chỗ mơ hồ kèm cách tự chốt.",
+      "Pha này chưa sửa file, chưa viết code, chưa đề xuất contract.",
+      last
+        ? `Đây là lượt đọc cuối của bạn. Mở đầu câu trả lời bằng đúng dòng ${READ_DONE_MARK}.`
+        : `Khi đã đọc xong, mở đầu câu trả lời bằng đúng dòng ${READ_DONE_MARK}. Chưa đọc xong thì nói phần còn thiếu, không viết dòng đó.`,
+    ].join("\n");
+  }
+  if (phase.step === "contract") {
+    return [
+      "Chủ đề chạy theo pha. Pha 2/3 · Chốt contract giữa các vai, lần lượt từng agent. Bám phần đọc tài liệu của mọi agent ở trên.",
+      "Contract gồm: API (endpoint, request, response, mã lỗi), kiểu dữ liệu dùng chung, và ranh giới phần việc của từng vai (vai nào sửa thư mục, file nào).",
+      `Khi đề xuất hoặc sửa contract, viết bản đầy đủ giữa một dòng ${CONTRACT_START_MARK} và một dòng ${CONTRACT_END_MARK}. Không viết bản rút gọn, vì app lấy đúng bản cuối để khoá.`,
+      `Nếu bạn đồng ý với bản contract mới nhất trong hội thoại mà không cần sửa, mở đầu bằng đúng dòng ${CONTRACT_AGREE_MARK}. Nếu bạn vừa viết bản mới và đồng ý với nó, cũng thêm dòng ${CONTRACT_AGREE_MARK}. Contract chỉ khoá khi mọi agent có vai cùng ghi dòng này cho cùng một bản.`,
+      "Pha này chưa sửa file và chưa viết code.",
+    ].join("\n");
+  }
+  const contract = phase.contractFile
+    ? `Contract đã khoá tại ${phase.contractFile}. Đọc file đó trước khi code.`
+    : "Contract đã khoá ở bản cuối trong hội thoại.";
+  return [
+    `Chủ đề chạy theo pha. Pha 3/3 · Code song song. Lượt của bạn: ${phase.turn}/${phase.budget}.`,
+    contract,
+    "Code đúng phần của vai mình theo contract. Không sửa contract, không sửa phần của vai khác. Agent khác đang code cùng lúc, nên hội thoại có thể chưa có phần của họ: bám contract, không đoán code của họ.",
+    `Nếu buộc phải đổi contract, mở đầu bằng đúng dòng "${CONTRACT_CHANGE_MARK}: <thay đổi cần có và lý do>" rồi dừng lượt này. App sẽ tạm dừng mọi agent và quay lại pha chốt contract.`,
+    "Khi phần của vai mình đã xong và đã tự kiểm tra (build, test nếu có), mở đầu bằng dòng KẾT QUẢ rồi tóm tắt phần đã làm, file đã sửa, cách chạy thử. Không ghi file kết quả chung: app tự gộp kết quả của mọi vai.",
+    last
+      ? "Đây là lượt cuối của bạn trong pha này. Nếu xong, mở đầu bằng dòng KẾT QUẢ. Nếu chưa xong, mở đầu bằng đúng dòng CẦN THÊM: N (N là số lượt còn cần) rồi nêu phần còn thiếu."
+      : "Chưa xong thì mô tả tiến độ và việc kế tiếp bằng Markdown. Không viết KẾT QUẢ khi chưa xong.",
   ].join("\n");
 }
 
@@ -1066,6 +1117,8 @@ async function echoReply(input: ReplyInput): Promise<string> {
   const from = input.replyTo?.name || input.peerName;
   const reply = input.summary
     ? echoSummary(input)
+    : input.phase
+      ? echoPhase(input, incoming)
     : input.brief?.last
     ? `KẾT QUẢ\n${input.brief.goal || input.brief.topic}`
     : input.replyTo?.boss
@@ -1078,6 +1131,24 @@ async function echoReply(input: ReplyInput): Promise<string> {
     await delay(16);
   }
   return reply;
+}
+
+/** Echo đi đúng các dấu của chủ đề theo pha, để thử luồng pha không cần CLI. */
+function echoPhase(input: ReplyInput, incoming: string): string {
+  const phase = input.phase;
+  const topic = input.brief?.topic || "chủ đề";
+  if (phase?.step === "read") return `${READ_DONE_MARK}\nEcho của ${input.selfName} đã đọc: ${topic}`;
+  if (phase?.step === "contract") {
+    if (/(?:^|\n)\s*CONTRACT\s*(?:\n|$)/u.test(incoming)) return `${CONTRACT_AGREE_MARK}\nEcho của ${input.selfName} đồng ý bản contract trên.`;
+    return [
+      CONTRACT_AGREE_MARK,
+      CONTRACT_START_MARK,
+      `- Contract echo cho: ${topic}`,
+      `- Người đề xuất: ${input.selfName}`,
+      CONTRACT_END_MARK,
+    ].join("\n");
+  }
+  return `KẾT QUẢ\nEcho của ${input.selfName} đã xong phần việc theo contract của: ${topic}`;
 }
 
 function echoSummary(input: ReplyInput): string {

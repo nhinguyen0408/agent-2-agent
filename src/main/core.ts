@@ -15,10 +15,21 @@ import {
   CODING_TURN_MAX,
   clampTurnLimit,
   codingNeed,
+  CONTRACT_AGREE_MARK,
+  CONTRACT_FILE,
+  contractBlock,
+  contractChange,
   decisionBlocks,
   decisionSection,
   emptyBrief,
   hasDecisionSection,
+  hasMarkLine,
+  PHASE_CONTRACT_TURNS,
+  PHASE_READ_TURNS,
+  phaseLabel,
+  phaseNumber,
+  phaseParallel,
+  READ_DONE_MARK,
   reportFileName,
   reportNumber,
   resultText,
@@ -27,6 +38,7 @@ import {
   sanitizeBrief,
   TOPIC_QUEUE_MAX,
   type DecisionEntry,
+  type PhaseState,
   type ProjectBrief,
   type RunStatus,
 } from "../shared/brief";
@@ -79,6 +91,8 @@ import type {
   WireDelta,
   WireGroup,
   WireGroupTurn,
+  WirePhaseReport,
+  PhaseReportStatus,
   WireReact,
   WireResume,
   WireSticker,
@@ -93,7 +107,7 @@ import {
   providerLabel,
 } from "../shared/types";
 import { AccessDenied, deniedRoles, denialText, latestRequest } from "../shared/access";
-import { AgentHost, CliResumeUnsupported, CliSessionLost, type ModelTurn } from "./agents";
+import { AgentHost, CliResumeUnsupported, CliSessionLost, type ModelTurn, type ReplyInput } from "./agents";
 import { CodingWatch, type CodingTrace } from "./codingTerm";
 import { parseCodingLog, type CodingLive, type CodingStep } from "../shared/codingLive";
 import { detectCli, detectLocalClis, installedCliList, parseCliList } from "./cliDetect";
@@ -155,6 +169,12 @@ export class AppCore {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly aborts = new Map<string, AbortController>();
   private readonly codingFileStamp = new Map<string, number>();
+  /** Việc của máy này trong pha song song: sessionId → mốc pha và số lượt đã chạy. */
+  private readonly phaseWork = new Map<string, { seq: number; turns: number; over: boolean }>();
+  /** Host: chủ đề theo pha vừa nhận lệnh bắt đầu, chờ relay xong mới mở pha đọc. */
+  private readonly phaseStart = new Set<string>();
+  /** Contract đã ghi ra đĩa theo session, để không ghi lại mỗi lần đồng bộ hồ sơ. */
+  private readonly contractSaved = new Map<string, string>();
   private readonly runs = new Map<string, BriefRun>();
   private readonly codingWatch = new CodingWatch();
   private readonly codingPending = new Map<string, CodingStep>();
@@ -795,7 +815,7 @@ export class AppCore {
     await this.startBrief(peerId);
   }
 
-  saveBrief(peerId: string, patch: { topic?: string; goal?: string; turnLimit?: number; coding?: boolean }): AppState {
+  saveBrief(peerId: string, patch: { topic?: string; goal?: string; turnLimit?: number; coding?: boolean; phased?: boolean }): AppState {
     const groupId = parseGroupKey(peerId);
     if (groupId) {
       const room = this.groupById(groupId);
@@ -807,10 +827,13 @@ export class AppCore {
       brief.topic = String(patch.topic ?? brief.topic).trim().slice(0, BRIEF_TOPIC_CAP);
       brief.goal = String(patch.goal ?? brief.goal).trim().slice(0, BRIEF_GOAL_CAP);
       if (typeof patch.coding === "boolean") brief.coding = patch.coding;
+      if (typeof patch.phased === "boolean") brief.phased = patch.phased;
       if (!brief.coding) {
         brief.needTurns = 0;
         brief.codingSince = 0;
       }
+      if (!brief.coding || !groupId) brief.phased = false;
+      if (!brief.phased) brief.phase = null;
       brief.turnLimit = clampTurnLimit(Number(patch.turnLimit ?? brief.turnLimit), brief.coding ? CODING_TURN_MAX : BRIEF_TURN_MAX);
       this.syncBrief(peerId, sessionId);
       this.scheduleSave();
@@ -1871,6 +1894,7 @@ export class AppCore {
             brief: this.promptBrief(bound),
             coding,
             codingRole: selfMember?.role,
+            phase: room ? this.promptPhase(bound) : undefined,
             resultFile: coding ? path.join(briefFolder(this.store.settings.workDir, bound), CODING_RESULT_FILE) : undefined,
             workDir: this.store.settings.workDir,
             confine: this.store.settings.confineWorkDir,
@@ -3816,6 +3840,7 @@ export class AppCore {
     brief.running = true;
     brief.turnsUsed = 0;
     brief.needTurns = 0;
+    brief.phase = null;
     if (brief.coding) {
       brief.codingSince = Date.now();
       this.resetCodingView(sessionId);
@@ -3875,6 +3900,9 @@ export class AppCore {
     const nextLimit = brief.turnsUsed >= brief.turnLimit ? brief.turnsUsed + add : brief.turnLimit + add;
     brief.turnLimit = clampTurnLimit(nextLimit, cap);
     brief.needTurns = 0;
+    if (brief.phased && brief.phase && phaseParallel(brief.phase.step) && !(room.turn && room.turn.left > 0)) {
+      return this.extendParallelPhase(room, sessionId, add);
+    }
     if (room.turn && room.turn.left > 0 && sessionId !== room.sessionId) {
       this.groupNote(room, "Đang có lượt ở phiên khác. Bấm Dừng trước khi gia hạn phiên này.", false, sessionId);
       return this.snapshot();
@@ -4007,9 +4035,13 @@ export class AppCore {
       const id = peerId();
       if (id) this.onGroupNote(id, body);
     });
-    socket.on("group-halt", (body: { groupId?: string }) => {
+    socket.on("group-halt", (body: { groupId?: string; quiet?: boolean }) => {
       const id = peerId();
-      if (id) this.onGroupHalt(id, String(body?.groupId || ""));
+      if (id) this.onGroupHalt(id, String(body?.groupId || ""), body?.quiet === true);
+    });
+    socket.on("group-phase", (body: WirePhaseReport) => {
+      const id = peerId();
+      if (id) this.onGroupPhase(id, body);
     });
     socket.on("group-pause", (body: { groupId?: string; sessionId?: string; lineId?: string; createdAt?: number; text?: string; fromPeerId?: string; fromName?: string }) => {
       const id = peerId();
@@ -4098,9 +4130,12 @@ export class AppCore {
     const hostTurn = room.hostId === this.store.peerId && msg.fromPeerId === socketPeer;
     if (hostTurn) {
       // Byte file (đính kèm / context) do máy gửi POST thẳng tới từng member; host chỉ relay chat.
+      const contractClosed = msg.kind === "agent" && this.contractHear(room, sessionId, msg.fromPeerId, String(msg.text ?? ""), !msg.turn);
+      if (contractClosed) msg.turn = null;
       this.planIncoming(room, msg);
       this.relay(room, "group-chat", msg, socketPeer);
       this.afterPlan(room, msg, socketPeer);
+      if (contractClosed) this.startCodePhase(room, sessionId);
       return;
     }
     if (msg.turn !== undefined) room.turn = msg.turn ? sanitizeTicket(msg.turn) : null;
@@ -4143,6 +4178,7 @@ export class AppCore {
     room.sessionId = room.sessionId || sessionId;
     this.applyBrief(groupKey(room.id), sessionId, body.brief);
     if (room.hostId === this.store.peerId) this.relay(room, "group-brief", body, socketPeer);
+    else this.phaseSync(room, sessionId);
     this.scheduleSave();
     this.pushNow();
   }
@@ -4221,13 +4257,13 @@ export class AppCore {
     this.pushNow();
   }
 
-  private onGroupHalt(socketPeer: string, groupId: string): void {
+  private onGroupHalt(socketPeer: string, groupId: string, quiet = false): void {
     const room = this.groupById(groupId);
     if (!room) return;
     if (room.hostId !== this.store.peerId && socketPeer !== room.hostId) return;
     if (room.hostId === this.store.peerId) this.relay(room, "group-halt", { groupId }, socketPeer);
-    this.haltGroupLocal(room, false);
-    this.groupNote(room, "Đã dừng.", false);
+    this.haltGroupLocal(room, false, quiet);
+    if (!quiet) this.groupNote(room, "Đã dừng.", false);
   }
 
   private onGroupLeave(socketPeer: string, body: { groupId?: string; peerId?: string }): void {
@@ -4448,6 +4484,14 @@ export class AppCore {
       }
       const stored = this.store.briefs[sessionId];
       const coding = Boolean(msg.brief?.coding ?? stored?.coding);
+      if (coding && Boolean(msg.brief?.phased ?? stored?.phased)) {
+        // Chủ đề theo pha: không xếp lượt; afterPlan mở pha đọc song song sau khi relay câu mở đầu.
+        room.turn = null;
+        msg.turn = null;
+        msg.cue = false;
+        this.phaseStart.add(sessionId);
+        return;
+      }
       const turns = msg.dialogue?.repliesLeft || stored?.turnLimit || (coding ? CODING_TURN_DEFAULT : 6);
       const order = coding
         ? codingSpeakOrder(room.members, turns)
@@ -4515,7 +4559,383 @@ export class AppCore {
     if (wire.cue && speaker === this.store.peerId) {
       void this.enqueueReply(groupKey(room.id), wire.sessionId || room.sessionId, room.turn?.mode === "topic", room.id);
     }
+    const started = wire.sessionId || room.sessionId;
+    if (this.phaseStart.delete(started)) this.startPhasedTopic(room, started);
     this.pushNow();
+  }
+
+  // ===== Chủ đề theo pha: đọc song song → chốt contract lần lượt → code song song =====
+  // Host giữ trạng thái pha trong brief.phase và đồng bộ bằng group-brief.
+  // Pha song song: mỗi máy có vai tự chạy vòng lượt của mình (phaseRun), xong thì báo host bằng group-phase.
+  // Pha contract: dùng TurnTicket như chủ đề thường; host xét dấu CHỐT CONTRACT ở từng câu agent.
+
+  private phaseOf(sessionId: string): PhaseState | null {
+    const brief = this.store.briefs[sessionId];
+    return brief?.phased && brief.phase ? brief.phase : null;
+  }
+
+  private nextPhaseSeq(phase: PhaseState | null): number {
+    return Math.max(Date.now(), (phase?.seq ?? 0) + 1);
+  }
+
+  /** Agent có vai đang nối, theo thứ tự vai. */
+  private phaseWorkers(room: GroupRoom): string[] {
+    const pool = [...new Set(codingSpeakOrder(room.members, Math.max(1, room.members.length)))];
+    return pool.filter((id) => this.canHear(room, id));
+  }
+
+  private phaseNames(room: GroupRoom, ids: string[]): string {
+    return ids
+      .map((id) => {
+        const record = this.memberRecord(room.members.find((member) => member.peerId === id) || { peerId: id, name: "Máy" });
+        return record.role ? `${record.name} (${codingRoleLabel(record.role)})` : record.name;
+      })
+      .join(", ");
+  }
+
+  private promptPhase(sessionId: string): ReplyInput["phase"] {
+    const brief = this.store.briefs[sessionId];
+    const phase = this.phaseOf(sessionId);
+    if (!brief?.running || !phase) return undefined;
+    const work = this.phaseWork.get(sessionId);
+    const turn = phaseParallel(phase.step) && work && work.seq === phase.seq ? work.turns + 1 : 1;
+    const contractFile =
+      phase.step === "code" && phase.contract ? path.join(briefFolder(this.store.settings.workDir, sessionId), CONTRACT_FILE) : undefined;
+    return { step: phase.step, turn, budget: phase.budget, contractFile };
+  }
+
+  /** Host: mở pha 1 (đọc song song) cho chủ đề vừa bắt đầu. */
+  private startPhasedTopic(room: GroupRoom, sessionId: string): void {
+    const key = groupKey(room.id);
+    const brief = this.ensureBrief(sessionId);
+    const workers = this.phaseWorkers(room);
+    room.sessionId = sessionId;
+    room.turn = null;
+    if (!workers.length) {
+      brief.running = false;
+      brief.phase = null;
+      this.syncBrief(key, sessionId);
+      this.groupNote(room, "Không có agent đã phân vai đang nối.", true, sessionId);
+      return;
+    }
+    brief.running = true;
+    brief.phase = {
+      step: "read",
+      seq: this.nextPhaseSeq(null),
+      workers,
+      done: [],
+      spent: [],
+      budget: PHASE_READ_TURNS,
+      plan: clampTurnLimit(brief.turnLimit, CODING_TURN_MAX),
+      contract: "",
+      changes: 0,
+      since: Date.now(),
+    };
+    // Ghi chú trước, hồ sơ sau: máy thành viên bắt đầu chạy ngay khi nhận hồ sơ.
+    this.groupNote(room, `Pha 1/3 · ${phaseLabel("read")}: ${this.phaseNames(room, workers)} cùng đọc song song.`, true, sessionId);
+    this.syncBrief(key, sessionId);
+    this.phaseSync(room, sessionId);
+    this.scheduleSave();
+    this.pushNow();
+  }
+
+  /** Mọi máy: ghi contract đã khoá ra đĩa, và tự chạy phần việc của mình nếu đang ở pha song song. */
+  private phaseSync(room: GroupRoom, sessionId: string): void {
+    const brief = this.store.briefs[sessionId];
+    const phase = this.phaseOf(sessionId);
+    if (!brief || !phase) return;
+    if (phase.step === "code" && phase.contract) void this.saveContract(sessionId, phase.contract);
+    if (!brief.running || !phaseParallel(phase.step)) return;
+    const self = this.store.peerId;
+    if (!phase.workers.includes(self) || phase.done.includes(self) || phase.spent.includes(self)) return;
+    const work = this.phaseWork.get(sessionId);
+    if (work && work.seq === phase.seq) return;
+    this.phaseWork.set(sessionId, { seq: phase.seq, turns: 0, over: false });
+    this.phaseRun(room, sessionId, phase.seq);
+  }
+
+  private phaseRun(room: GroupRoom, sessionId: string, seq: number): void {
+    const work = this.phaseWork.get(sessionId);
+    if (!work || work.seq !== seq || work.over) return;
+    void this.enqueueReply(groupKey(room.id), sessionId, true, room.id).then((text) => this.phaseAfter(room.id, sessionId, seq, text));
+  }
+
+  /** Sau mỗi lượt của máy này trong pha song song: chạy tiếp, hoặc báo host đã xong / hết lượt / xin đổi contract. */
+  private phaseAfter(groupId: string, sessionId: string, seq: number, text: string): void {
+    const room = this.groupById(groupId);
+    const brief = this.store.briefs[sessionId];
+    const phase = this.phaseOf(sessionId);
+    const work = this.phaseWork.get(sessionId);
+    if (!room || !brief?.running || !phase || !work || work.over || work.seq !== seq || phase.seq !== seq) return;
+    // Chuỗi rỗng: lượt lỗi hoặc bị dừng. Nhánh lỗi đã tạm dừng chủ đề, không tự chạy lại.
+    if (!text.trim()) return;
+    work.turns += 1;
+    let status: PhaseReportStatus | "" = "";
+    let reason = "";
+    if (phase.step === "read") {
+      if (hasMarkLine(text, READ_DONE_MARK) || work.turns >= phase.budget) status = "done";
+    } else {
+      reason = contractChange(text);
+      if (reason) status = "change";
+      else if (resultText(text)) status = "done";
+      else if (work.turns >= phase.budget) status = "spent";
+    }
+    if (!status) {
+      this.phaseRun(room, sessionId, seq);
+      return;
+    }
+    work.over = true;
+    const report: WirePhaseReport = { groupId: room.id, sessionId, seq, status, reason };
+    if (room.hostId === this.store.peerId) this.phaseReport(room, this.store.peerId, report);
+    else this.sendTo(room.hostId, "group-phase", report);
+  }
+
+  private onGroupPhase(socketPeer: string, body: WirePhaseReport): void {
+    const room = this.groupById(String(body?.groupId || ""));
+    if (!room || room.hostId !== this.store.peerId) return;
+    this.phaseReport(room, socketPeer, body);
+  }
+
+  /** Host: ghi nhận một agent xong pha song song; đủ người thì chuyển pha. */
+  private phaseReport(room: GroupRoom, from: string, body: WirePhaseReport): void {
+    const sessionId = String(body?.sessionId || "");
+    const brief = this.store.briefs[sessionId];
+    const phase = this.phaseOf(sessionId);
+    if (!brief?.running || !phase || !phaseParallel(phase.step) || phase.seq !== Number(body.seq) || !phase.workers.includes(from)) return;
+    if (body.status === "change") {
+      if (phase.step !== "code") return;
+      this.reopenContract(room, sessionId, from, String(body.reason || "").slice(0, 2000) || "không nêu lý do");
+      return;
+    }
+    if (body.status === "done") {
+      if (!phase.done.includes(from)) phase.done.push(from);
+      phase.spent = phase.spent.filter((id) => id !== from);
+    } else if (body.status === "spent") {
+      if (!phase.spent.includes(from) && !phase.done.includes(from)) phase.spent.push(from);
+    } else {
+      return;
+    }
+    const waiting = phase.workers.filter((id) => !phase.done.includes(id) && !phase.spent.includes(id));
+    if (waiting.length) {
+      this.syncBrief(groupKey(room.id), sessionId);
+      this.scheduleSave();
+      this.pushNow();
+      return;
+    }
+    if (phase.step === "read") this.startContractPhase(room, sessionId, "");
+    else this.finishCodePhase(room, sessionId);
+  }
+
+  /** Host: pha 2, các agent có vai lần lượt đề xuất / góp ý contract. */
+  private startContractPhase(room: GroupRoom, sessionId: string, firstId: string): void {
+    const key = groupKey(room.id);
+    const brief = this.ensureBrief(sessionId);
+    const phase = brief.phase;
+    if (!phase) return;
+    const live = phase.workers.filter((id) => this.canHear(room, id));
+    const start = Math.max(0, live.indexOf(firstId));
+    const ring = [...live.slice(start), ...live.slice(0, start)];
+    const order: string[] = [];
+    for (let index = 0; index < PHASE_CONTRACT_TURNS * Math.max(1, ring.length); index += 1) order.push(ring[index % ring.length]);
+    brief.phase = { ...phase, step: "contract", seq: this.nextPhaseSeq(phase), workers: live.length ? live : phase.workers, done: [], spent: [], since: Date.now() };
+    const ticket = ring.length ? this.skipOffline(room, ticketFrom(order, "topic")) : null;
+    room.sessionId = sessionId;
+    room.turn = ticket;
+    brief.running = Boolean(ticket);
+    brief.needTurns = 0;
+    brief.turnLimit = clampTurnLimit(Math.max(brief.turnLimit, brief.turnsUsed + order.length), CODING_TURN_MAX);
+    this.groupNote(
+      room,
+      ticket
+        ? `Pha 2/3 · ${phaseLabel("contract")}: ${this.phaseNames(room, ring)} lần lượt đề xuất và góp ý, tối đa ${order.length} lượt. Contract khoá khi mọi agent ghi ${CONTRACT_AGREE_MARK} cho cùng một bản.`
+        : "Không có agent đã phân vai đang nối để chốt contract.",
+      true,
+      sessionId,
+    );
+    this.syncBrief(key, sessionId);
+    this.relay(room, "group-turn", { groupId: room.id, sessionId, turn: ticket, go: Boolean(ticket) } satisfies WireGroupTurn);
+    if (ticket?.speakerId === this.store.peerId) void this.enqueueReply(key, sessionId, true, room.id);
+    this.scheduleSave();
+    this.pushNow();
+  }
+
+  /**
+   * Host: xét một câu agent ở pha contract.
+   * Bản mới (khối CONTRACT … HẾT CONTRACT) xóa các đồng ý cũ; dòng CHỐT CONTRACT ghi đồng ý cho bản mới nhất.
+   * @returns true khi mọi agent có vai đang nối đã đồng ý cùng một bản
+   */
+  private contractHear(room: GroupRoom, sessionId: string, from: string, text: string, last: boolean): boolean {
+    const brief = this.store.briefs[sessionId];
+    const phase = this.phaseOf(sessionId);
+    if (!brief || !phase || phase.step !== "contract" || !phase.workers.includes(from)) return false;
+    const block = contractBlock(text);
+    const agree = hasMarkLine(text, CONTRACT_AGREE_MARK);
+    if (block) {
+      phase.contract = block;
+      phase.done = agree ? [from] : [];
+    } else if (agree && phase.contract) {
+      if (!phase.done.includes(from)) phase.done.push(from);
+    } else {
+      phase.done = phase.done.filter((id) => id !== from);
+    }
+    const live = phase.workers.filter((id) => this.canHear(room, id));
+    const closed = Boolean(phase.contract) && live.length > 0 && live.every((id) => phase.done.includes(id));
+    if (!closed) {
+      this.syncBrief(groupKey(room.id), sessionId);
+      if (last) {
+        this.groupNote(
+          room,
+          `Hết lượt chốt contract mà các agent chưa cùng ghi ${CONTRACT_AGREE_MARK} cho một bản. Bấm Gia hạn để bàn tiếp, hoặc Dừng.`,
+          true,
+          sessionId,
+        );
+      }
+    }
+    return closed;
+  }
+
+  /** Host: khoá contract và mở pha 3, mọi agent có vai code song song. */
+  private startCodePhase(room: GroupRoom, sessionId: string): void {
+    const key = groupKey(room.id);
+    const brief = this.ensureBrief(sessionId);
+    const phase = brief.phase;
+    if (!phase?.contract) return;
+    const live = phase.workers.filter((id) => this.canHear(room, id));
+    room.turn = null;
+    if (!live.length) {
+      brief.running = false;
+      this.syncBrief(key, sessionId);
+      this.groupNote(room, "Không có agent đã phân vai đang nối để code.", true, sessionId);
+      return;
+    }
+    brief.phase = { ...phase, step: "code", seq: this.nextPhaseSeq(phase), workers: live, done: [], spent: [], budget: phase.plan, since: Date.now() };
+    brief.running = true;
+    brief.needTurns = 0;
+    brief.codingSince = Date.now();
+    const file = path.join("briefs", sessionId, CONTRACT_FILE);
+    this.groupNote(
+      room,
+      `Đã chốt contract, lưu tại ${file} trên mỗi máy. Pha 3/3 · ${phaseLabel("code")}: ${this.phaseNames(room, live)}, mỗi agent tối đa ${phase.plan} lượt. Agent nào cần đổi contract thì ghi dòng ĐỔI CONTRACT: …`,
+      true,
+      sessionId,
+    );
+    this.syncBrief(key, sessionId);
+    this.phaseSync(room, sessionId);
+    this.scheduleSave();
+    this.pushNow();
+  }
+
+  /** Host: một agent xin đổi contract → dừng mọi agent đang code, quay lại pha 2. */
+  private reopenContract(room: GroupRoom, sessionId: string, from: string, reason: string): void {
+    const brief = this.ensureBrief(sessionId);
+    const phase = brief.phase;
+    if (!phase) return;
+    this.groupNote(room, `${this.phaseNames(room, [from])} xin đổi contract: ${reason}\nTạm dừng code, quay lại pha chốt contract.`, true, sessionId);
+    this.relay(room, "group-halt", { groupId: room.id, quiet: true });
+    this.haltGroupLocal(room, false, true);
+    brief.phase = { ...phase, changes: phase.changes + 1 };
+    this.startContractPhase(room, sessionId, from);
+  }
+
+  /** Host: hết pha code. Đủ KẾT QUẢ thì gộp vào ket-qua.md; có agent hết lượt thì dừng chờ gia hạn. */
+  private finishCodePhase(room: GroupRoom, sessionId: string): void {
+    const key = groupKey(room.id);
+    const brief = this.ensureBrief(sessionId);
+    const phase = brief.phase;
+    if (!phase) return;
+    brief.running = false;
+    if (phase.spent.length) {
+      this.syncBrief(key, sessionId);
+      this.groupNote(
+        room,
+        `${this.phaseNames(room, phase.spent)} hết lượt mà chưa có KẾT QUẢ. Bấm Gia hạn để các agent này làm tiếp; agent đã xong không chạy lại.`,
+        true,
+        sessionId,
+      );
+      this.scheduleSave();
+      this.pushNow();
+      return;
+    }
+    this.syncBrief(key, sessionId);
+    this.groupNote(room, "Pha 3/3 xong: mọi agent đã có KẾT QUẢ. Đang gộp vào ket-qua.md.", true, sessionId);
+    void this.publishCodingResult(room, sessionId, this.mergedPhaseResult(room, sessionId, phase));
+    this.scheduleSave();
+    this.pushNow();
+  }
+
+  /** Gộp khối KẾT QUẢ mới nhất của từng agent có vai thành một khối KẾT QUẢ chung. */
+  private mergedPhaseResult(room: GroupRoom, sessionId: string, phase: PhaseState): string {
+    const lines = this.store.transcripts[sessionId] ?? [];
+    const parts: string[] = [];
+    for (const id of phase.workers) {
+      const line = [...lines].reverse().find((item) => item.kind === "agent" && item.fromPeerId === id && !item.pending && resultText(item.text));
+      const body = line ? resultText(line.text).replace(/^\s*KẾT QUẢ[^\n]*\n?/u, "").trim() : "";
+      parts.push(`## ${this.phaseNames(room, [id])}`, "", body || "Không thấy khối KẾT QUẢ của agent này trong hội thoại.", "");
+    }
+    return [
+      "KẾT QUẢ",
+      "",
+      `Gộp từ pha code song song. Contract đã khoá: ${path.join("briefs", sessionId, CONTRACT_FILE)}${phase.changes ? ` (đã mở lại ${phase.changes} lần)` : ""}.`,
+      "",
+      ...parts,
+    ].join("\n").trim();
+  }
+
+  /** Host: Gia hạn khi đang ở pha song song. Đang chạy thì nới hạn; đã dừng thì cho các agent chưa xong chạy lại. */
+  private extendParallelPhase(room: GroupRoom, sessionId: string, add: number): AppState {
+    const key = groupKey(room.id);
+    const brief = this.ensureBrief(sessionId);
+    const phase = brief.phase;
+    if (!phase) return this.snapshot();
+    const waiting = phase.workers.filter((id) => !phase.done.includes(id));
+    if (!waiting.length) {
+      this.groupNote(room, "Mọi agent đã xong pha này.", false, sessionId);
+      return this.snapshot();
+    }
+    if (brief.running) {
+      phase.budget = clampTurnLimit(phase.budget + add, CODING_TURN_MAX);
+    } else {
+      brief.phase = { ...phase, seq: this.nextPhaseSeq(phase), spent: [], budget: clampTurnLimit(add, CODING_TURN_MAX) };
+      brief.running = true;
+      room.sessionId = sessionId;
+      room.turn = null;
+    }
+    this.groupNote(
+      room,
+      `Gia hạn pha ${phaseNumber(phase.step)}/3 · ${phaseLabel(phase.step)}: ${this.phaseNames(room, waiting)} làm thêm tối đa ${add} lượt.`,
+      true,
+      sessionId,
+    );
+    this.syncBrief(key, sessionId);
+    this.phaseSync(room, sessionId);
+    this.scheduleSave();
+    this.pushNow();
+    return this.snapshot();
+  }
+
+  /** Host: agent mất kết nối giữa pha song song thì coi như hết lượt, để nhóm không chờ mãi. */
+  private phaseDropWorker(peerId: string): void {
+    for (const room of this.store.groups) {
+      if (room.hostId !== this.store.peerId || !room.sessionId) continue;
+      const phase = this.phaseOf(room.sessionId);
+      if (!this.store.briefs[room.sessionId]?.running || !phase || !phaseParallel(phase.step)) continue;
+      if (!phase.workers.includes(peerId) || phase.done.includes(peerId) || phase.spent.includes(peerId)) continue;
+      this.groupNote(room, `${this.phaseNames(room, [peerId])} mất kết nối, coi như hết lượt ở pha này.`, true, room.sessionId);
+      this.phaseReport(room, peerId, { groupId: room.id, sessionId: room.sessionId, seq: phase.seq, status: "spent", reason: "" });
+    }
+  }
+
+  private async saveContract(sessionId: string, text: string): Promise<void> {
+    if (this.contractSaved.get(sessionId) === text) return;
+    this.contractSaved.set(sessionId, text);
+    try {
+      const body = `# Contract đã chốt\n\nFile do LAN Agents ghi khi các agent cùng ghi ${CONTRACT_AGREE_MARK}. Không sửa tay khi các agent đang code.\n\n${text}\n`;
+      const saved = await saveExact(briefFolder(this.store.settings.workDir, sessionId), CONTRACT_FILE, Buffer.from(body, "utf8"));
+      if (fileRef(saved)) allowPreview(saved);
+    } catch (err) {
+      this.contractSaved.delete(sessionId);
+      this.noteError("ghi file contract", err);
+    }
   }
 
   /** Nhả / chuyển lượt nhóm khi máy này là speaker nhưng không xuất được câu agent (lỗi, dừng, hàng đầy). */
@@ -4545,16 +4965,26 @@ export class AppCore {
     const live = room.turn;
     const speaking = Boolean(live && live.speakerId === this.store.peerId);
     let upcoming: TurnTicket | null = speaking && live ? nextTicket(live) : live;
+    let contractClosed = false;
     if (speaking && live?.mode === "topic") {
       const brief = this.ensureBrief(sessionId);
       const text = wire.text || "";
-      const done = Boolean(brief.coding && resultText(text));
+      const phased = Boolean(brief.phased && brief.phase);
+      const done = Boolean(brief.coding && !phased && resultText(text));
       if (done) upcoming = null;
+      if (phased && room.hostId === this.store.peerId && this.contractHear(room, sessionId, this.store.peerId, text, !upcoming)) {
+        upcoming = null;
+        contractClosed = true;
+      }
       if (brief.coding) brief.needTurns = done || upcoming ? 0 : codingNeed(text);
       const cap = brief.coding ? CODING_TURN_MAX : BRIEF_TURN_MAX;
       brief.turnLimit = clampTurnLimit(Math.max(brief.turnLimit, brief.turnsUsed + 1 + (upcoming ? upcoming.left : 0)), cap);
       this.finishBriefTurn(sessionId, wire);
-      if (!upcoming) {
+      if (contractClosed) {
+        brief.running = true;
+        wire.dialogue = undefined;
+        wire.brief = sanitizeBrief(brief);
+      } else if (!upcoming) {
         brief.running = false;
         wire.dialogue = undefined;
         wire.brief = sanitizeBrief(brief);
@@ -4573,6 +5003,7 @@ export class AppCore {
     if (speaking && room.hostId === this.store.peerId && upcoming?.speakerId === this.store.peerId) {
       void this.enqueueReply(groupKey(room.id), sessionId, upcoming.mode === "topic", room.id);
     }
+    if (contractClosed) this.startCodePhase(room, sessionId);
     this.pushNow();
   }
 
@@ -4613,14 +5044,22 @@ export class AppCore {
     return false;
   }
 
-  private haltGroupLocal(room: GroupRoom, tell: boolean): void {
+  /**
+   * Dừng agent của nhóm trên máy này.
+   * @param keepRun - giữ brief.running (dừng tạm khi mở lại contract), để báo cáo lần chạy không bị cắt đôi
+   */
+  private haltGroupLocal(room: GroupRoom, tell: boolean, keepRun = false): void {
     const key = groupKey(room.id);
     this.abortSummary(key);
     this.epochs.set(key, (this.epochs.get(key) ?? 0) + 1);
     this.aborts.get(key)?.abort();
     room.turn = null;
     const brief = room.sessionId ? this.store.briefs[room.sessionId] : undefined;
-    if (brief?.running) brief.running = false;
+    if (brief?.running && !keepRun) brief.running = false;
+    if (room.sessionId) {
+      this.phaseWork.delete(room.sessionId);
+      this.phaseStart.delete(room.sessionId);
+    }
     if (tell) this.relay(room, "group-halt", { groupId: room.id });
     this.scheduleSave();
     this.pushNow();
@@ -4696,6 +5135,7 @@ export class AppCore {
 
   private advanceIfSpeakerLeft(peerId: string): void {
     if (this.isLinked(peerId)) return;
+    this.phaseDropWorker(peerId);
     for (const room of this.store.groups) {
       if (room.hostId !== this.store.peerId || room.turn?.speakerId !== peerId) continue;
       const upcoming = this.skipOffline(room, nextTicket(room.turn));
@@ -5109,8 +5549,11 @@ export class AppCore {
     const lines = (this.store.transcripts[run.sessionId] ?? []).filter((line) => !run.before.has(line.id));
     const replies = lines.filter((line) => line.kind === "agent" && !line.pending && line.text.trim());
     if (!peerKey || !replies.length) return;
-    const final = [...replies].reverse().find((line) => resultText(line.text));
-    const status: RunStatus = final ? "done" : brief.turnsUsed >= brief.turnLimit ? "limit" : "stopped";
+    // Chủ đề theo pha chỉ xong khi mọi agent có vai đã có KẾT QUẢ ở pha code, không phải khi một agent viết KẾT QUẢ.
+    const phase = brief.phased ? brief.phase : null;
+    const phaseDone = Boolean(phase && phase.step === "code" && phase.workers.every((id) => phase.done.includes(id)));
+    const final = phase && !phaseDone ? undefined : [...replies].reverse().find((line) => resultText(line.text));
+    const status: RunStatus = final ? "done" : phase?.spent.length || brief.turnsUsed >= brief.turnLimit ? "limit" : "stopped";
     const room = this.roomFromKey(peerKey);
     const roleOf = (peerId: string) => {
       const role = codingRole(room?.members.find((member) => member.peerId === peerId)?.role);

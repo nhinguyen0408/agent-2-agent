@@ -172,6 +172,33 @@ Ví dụ `N = 4`, người bấm nút trên máy A:
 
 Tin trùng `id` vẫn được cập nhật chữ, nhưng không kích thêm một lượt trả lời.
 
+## Chủ đề coding theo pha
+
+Chỉ có trong **nhóm**, khi bật **Chế độ coding** và ô **Chạy theo pha** trong khối chủ đề. Chỉ các agent đã được phân vai mới tham gia. Máy tạo nhóm (host) điều phối và giữ trạng thái pha trong `brief.phase` (`src/shared/brief.ts`), đồng bộ cho cả nhóm bằng `group-brief`.
+
+| Pha | Cách chạy | Kết thúc khi |
+| --- | --- | --- |
+| 1 · Đọc tài liệu | **Song song**. Mỗi máy có vai tự chạy agent của mình, tối đa 3 lượt. | Agent mở đầu bằng dòng `ĐÃ ĐỌC`, hoặc hết 3 lượt. |
+| 2 · Chốt contract | **Lần lượt**, dùng `TurnTicket` như chủ đề thường. Tối đa 4 lượt cho mỗi agent. Ai xin đổi contract thì nói trước. | Mọi agent có vai cùng ghi dòng `CHỐT CONTRACT` cho bản mới nhất. |
+| 3 · Code song song | **Song song**. Mỗi agent có tối đa số lượt trong ô **Lượt**. | Agent mở đầu bằng `KẾT QUẢ`, hoặc hết lượt. |
+
+Pha contract:
+
+- Bản contract đầy đủ nằm giữa một dòng `CONTRACT` và một dòng `HẾT CONTRACT`. Mỗi bản mới xoá các đồng ý cũ. Agent vừa viết bản mới có thể thêm `CHỐT CONTRACT` để đồng ý luôn.
+- Hết lượt mà chưa cùng đồng ý một bản thì chủ đề dừng, kèm ghi chú. **Gia hạn** cho bàn tiếp.
+- Khi khoá, bản cuối được ghi vào `briefs/<phiên>/contract.md` trên mọi máy. Prompt pha code chỉ tới đúng file này.
+
+Pha code:
+
+- Agent nào cần đổi contract thì mở đầu bằng dòng `ĐỔI CONTRACT: <thay đổi và lý do>`. Host gửi `group-halt` kèm `quiet: true`: mọi agent dừng, nhưng `running` vẫn bật, nên báo cáo lần chạy không bị tách đôi. Sau đó nhóm quay lại pha contract.
+- Agent không ghi file kết quả chung. Khi mọi agent đã có `KẾT QUẢ`, host gộp khối `KẾT QUẢ` mới nhất của từng vai vào `ket-qua.md` và gửi cho cả nhóm.
+- Có agent hết lượt thì chủ đề dừng. **Gia hạn** chỉ cho các agent chưa xong chạy thêm. Agent đã xong không chạy lại. Gia hạn lúc pha đang chạy thì chỉ nới hạn lượt.
+- Báo cáo `ket-qua-NN.md` chỉ ghi **Hoàn thành** khi mọi agent có vai đã xong pha code.
+
+Ở pha song song, mỗi máy dùng hàng đợi agent của chính nó. Xong một lượt, máy tự xếp lượt kế. Khi xong pha hoặc hết lượt, máy gửi `group-phase` `{ groupId, sessionId, seq, status: "done" | "spent" | "change", reason? }` cho host. `seq` đổi mỗi lần chuyển pha hoặc gia hạn, nên báo cáo cũ bị bỏ qua. Agent mất kết nối giữa pha song song được tính là hết lượt.
+
+Runtime **Echo** đi đúng các dấu của từng pha, nên chạy thử được cả luồng mà không cần CLI.
+
 ## Dừng
 
 **Dừng** chỉ bật khi hội thoại của máy đang chọn có dòng `pending`.
@@ -293,6 +320,7 @@ Chỉ socket đã qua `hello` và đang nối mới được xử lý `chat`. Bu
 | `halt` | Hủy lượt đang chạy trên máy nhận. |
 | `activity` | `{ typing?, replying? }`. |
 | `aside` | Dòng hệ thống ngắn, tối đa 500 ký tự. HTTP trigger dùng sự kiện này. |
+| `group-phase` | Máy có vai báo host: xong pha song song, hết lượt, hoặc xin đổi contract. Xem [Chủ đề coding theo pha](#chủ-đề-coding-theo-pha). |
 | `react` | `WireReact`: `{ lineId, sessionId, emoji, on }`. Bật/tắt reaction của người gửi. |
 | `sticker` | `WireSticker`: dòng sticker, kèm `data` base64 khi là gói ảnh. Không gọi agent. |
 
