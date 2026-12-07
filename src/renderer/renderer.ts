@@ -1,4 +1,4 @@
-import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, TOPIC_QUEUE_MAX, resultText, type BriefFile, type ProjectBrief, type QueuedTopic } from "../shared/brief";
+import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, TOPIC_QUEUE_MAX, phaseLabel, phaseNumber, phaseParallel, resultText, type BriefFile, type ProjectBrief, type QueuedTopic } from "../shared/brief";
 import { mergeCodingStep, type CodingLive, type CodingStep, type CodingViewSnap } from "../shared/codingLive";
 import { CODING_ROLES, GROUP_BRIEF_MAX, GROUP_MAX, codingRoleLabel, groupBriefAllowed, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
 import type { AppState, ChatLine, ChatNotice, ChatReplyRef, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
@@ -21,7 +21,7 @@ declare global {
       send: (peerId: string, text: string, attachmentPath?: string, replyToId?: string) => Promise<void>;
       pickDiscuss: () => Promise<string | null>;
       dialogue: (peerId: string, topic: string, replies: number) => Promise<void>;
-      saveBrief: (peerId: string, patch: { topic: string; goal: string; turnLimit: number; coding?: boolean }) => Promise<AppState>;
+      saveBrief: (peerId: string, patch: { topic: string; goal: string; turnLimit: number; coding?: boolean; phased?: boolean }) => Promise<AppState>;
       pickBriefFiles: () => Promise<string[]>;
       addBriefFiles: (peerId: string, paths: string[]) => Promise<AppState>;
       removeBriefFile: (peerId: string, name: string) => Promise<AppState>;
@@ -279,6 +279,11 @@ function boot(host: HTMLElement): void {
                 <input id="brief-coding" type="checkbox" />
                 <span id="brief-coding-copy">Chế độ coding. Mặc định 50 lượt, dừng khi có kết quả. Diff hiện trong hội thoại. Tin nhắn agent có icon để mở file log.</span>
               </label>
+              <label id="brief-phased-row" class="coding-toggle" hidden>
+                <input id="brief-phased" type="checkbox" />
+                <span>Chạy theo pha: các agent có vai cùng đọc tài liệu song song, rồi lần lượt chốt contract, rồi code song song theo contract đã khoá. Ô Lượt là số lượt code tối đa của mỗi agent.</span>
+              </label>
+              <p id="brief-phase" class="brief-phase" hidden></p>
               <div id="brief-roles" class="brief-roles" hidden></div>
               <div class="brief-queue">
                 <div class="brief-queue-head">
@@ -1018,6 +1023,10 @@ function boot(host: HTMLElement): void {
     if (!box.checked && current === CODING_TURN_DEFAULT) turns.value = "6";
     if (!active) return;
     syncCodingRoles();
+    void flushBrief(active);
+  });
+  must<HTMLInputElement>("#brief-phased").addEventListener("change", () => {
+    if (!active) return;
     void flushBrief(active);
   });
   must<HTMLButtonElement>("#stop").addEventListener("click", () => {
@@ -1795,6 +1804,7 @@ function boot(host: HTMLElement): void {
       host ? "Bạn tạo nhóm" : "Máy khác tạo nhóm",
       turnName ? `Đến lượt ${turnName}` : "",
       next.briefs[sessionId]?.coding ? "Coding" : "",
+      phaseTag(next.briefs[sessionId]),
       sessionLinkNote(next, groupSession),
     ]
       .filter(Boolean)
@@ -2000,6 +2010,8 @@ function boot(host: HTMLElement): void {
       needTurns: 0,
       codingSince: 0,
       files: [],
+      phased: false,
+      phase: null,
     };
     const topic = must<HTMLInputElement>("#brief-topic");
     const goal = must<HTMLTextAreaElement>("#brief-goal");
@@ -2024,6 +2036,14 @@ function boot(host: HTMLElement): void {
     if (document.activeElement !== codingBox) codingBox.checked = codingOn;
     codingBox.disabled = briefCapped || current.running;
     must<HTMLElement>("#brief-coding-copy").textContent = codingCopy(grouped);
+    const phasedBox = must<HTMLInputElement>("#brief-phased");
+    must<HTMLElement>("#brief-phased-row").hidden = !grouped || briefCapped || !codingOn;
+    if (document.activeElement !== phasedBox) phasedBox.checked = current.phased;
+    phasedBox.disabled = briefCapped || current.running;
+    const phaseText = phaseStatus(current, group);
+    const phaseLine = must<HTMLElement>("#brief-phase");
+    phaseLine.hidden = !phaseText;
+    phaseLine.textContent = phaseText;
     paintBriefRoles(grouped && !briefCapped, codingOn, current.running);
     const replies = turns.closest("label");
     if (replies instanceof HTMLElement) {
@@ -2247,6 +2267,34 @@ function boot(host: HTMLElement): void {
     }
   }
 
+  function phaseTag(brief: ProjectBrief | undefined): string {
+    if (!brief?.phased || !brief.phase || !brief.running) return "";
+    return `Pha ${phaseNumber(brief.phase.step)}/3 · ${phaseLabel(brief.phase.step)}`;
+  }
+
+  function phaseStatus(brief: ProjectBrief, group: GroupRoom | undefined): string {
+    const phase = brief.phased ? brief.phase : null;
+    if (!phase || !group || !state) return "";
+    const name = (id: string) => {
+      const member = group.members.find((item) => item.peerId === id);
+      return member ? displayName(state as AppState, id, member.name) : "Máy";
+    };
+    const list = (ids: string[]) => ids.map(name).join(", ");
+    const head = `Pha ${phaseNumber(phase.step)}/3 · ${phaseLabel(phase.step)}${brief.running ? "" : " · đã dừng"}`;
+    const parts = [head];
+    if (phaseParallel(phase.step)) {
+      const working = phase.workers.filter((id) => !phase.done.includes(id) && !phase.spent.includes(id));
+      if (phase.done.length) parts.push(`Xong: ${list(phase.done)}`);
+      if (working.length && brief.running) parts.push(`Đang làm: ${list(working)}`);
+      if (phase.spent.length) parts.push(`Hết lượt: ${list(phase.spent)}`);
+      parts.push(`Tối đa ${phase.budget} lượt mỗi agent`);
+    } else {
+      parts.push(phase.contract ? `Đồng ý bản mới nhất: ${phase.done.length ? list(phase.done) : "chưa ai"}` : "Chưa có bản contract");
+    }
+    if (phase.changes) parts.push(`Đã mở lại contract ${phase.changes} lần`);
+    return parts.join(" · ");
+  }
+
   function codingCopy(grouped: boolean): string {
     return grouped
       ? "Chế độ coding. Mỗi agent chỉ làm đúng vai đã giao. Mặc định 50 lượt, dừng ngay khi có kết quả. Nút Coding trên đầu hội thoại mở cửa sổ nổi, nền tối, và nhấp nháy khi agent đang sửa code. Icon trên tin nhắn agent mở file log Markdown, xem lại hoặc xóa lúc nào cũng được."
@@ -2353,6 +2401,7 @@ function boot(host: HTMLElement): void {
       goal: must<HTMLTextAreaElement>("#brief-goal").value,
       turnLimit: Number.isFinite(turns) ? Math.max(1, Math.min(cap, Math.round(turns))) : coding ? CODING_TURN_DEFAULT : 6,
       coding,
+      phased: Boolean(group) && coding && must<HTMLInputElement>("#brief-phased").checked,
     });
   }
 

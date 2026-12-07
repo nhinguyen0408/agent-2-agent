@@ -2482,6 +2482,18 @@ label.coding-toggle span {
   line-height: 1.35;
 }
 
+.brief-phase {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.brief-phase[hidden] { display: none; }
+
 .brief-roles {
   display: flex;
   flex-direction: column;

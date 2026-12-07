@@ -347,7 +347,7 @@ if (!gotLock) {
         const picked = host ? await dialog.showOpenDialog(host, options) : await dialog.showOpenDialog(options);
         return picked.canceled ? [] : picked.filePaths;
       });
-      expose(IPC.saveBrief, (_event, peerId: string, patch: { topic?: string; goal?: string; turnLimit?: number; coding?: boolean }) => {
+      expose(IPC.saveBrief, (_event, peerId: string, patch: { topic?: string; goal?: string; turnLimit?: number; coding?: boolean; phased?: boolean }) => {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.saveBrief(String(peerId), patch ?? {});
       });

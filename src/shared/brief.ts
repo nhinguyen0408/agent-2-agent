@@ -20,6 +20,44 @@ export type BriefFile = {
   path?: string;
 };
 
+/**
+ * Chủ đề coding theo pha (chỉ trong nhóm):
+ * read (song song) → contract (lần lượt) → code (song song).
+ */
+export type PhaseStep = "read" | "contract" | "code";
+
+export type PhaseState = {
+  step: PhaseStep;
+  /** Mốc của pha hiện tại; đổi mỗi lần chuyển pha hoặc gia hạn để agent biết chạy lại. */
+  seq: number;
+  /** peerId các agent có vai, theo thứ tự vai. */
+  workers: string[];
+  /** Agent đã xong pha này (có dấu kết thúc). */
+  done: string[];
+  /** Agent hết lượt của pha này mà chưa xong. */
+  spent: string[];
+  /** Số lượt tối đa mỗi agent trong pha song song hiện tại. */
+  budget: number;
+  /** Số lượt code mỗi agent do người đặt (ô Lượt khi bắt đầu). */
+  plan: number;
+  /** Bản contract mới nhất (đã khoá khi sang pha code). */
+  contract: string;
+  /** Số lần mở lại contract vì agent xin đổi. */
+  changes: number;
+  /** Lúc bắt đầu pha hiện tại. */
+  since: number;
+};
+
+export const PHASE_READ_TURNS = 3;
+export const PHASE_CONTRACT_TURNS = 4;
+export const PHASE_CONTRACT_CAP = 20_000;
+export const CONTRACT_FILE = "contract.md";
+export const READ_DONE_MARK = "ĐÃ ĐỌC";
+export const CONTRACT_AGREE_MARK = "CHỐT CONTRACT";
+export const CONTRACT_START_MARK = "CONTRACT";
+export const CONTRACT_END_MARK = "HẾT CONTRACT";
+export const CONTRACT_CHANGE_MARK = "ĐỔI CONTRACT";
+
 export type ProjectBrief = {
   topic: string;
   goal: string;
@@ -30,10 +68,98 @@ export type ProjectBrief = {
   needTurns: number;
   codingSince: number;
   files: BriefFile[];
+  /** Chạy theo pha: đọc song song → chốt contract → code song song. Chỉ dùng với coding trong nhóm. */
+  phased: boolean;
+  phase: PhaseState | null;
 };
 
 export function emptyBrief(): ProjectBrief {
-  return { topic: "", goal: "", turnLimit: 6, turnsUsed: 0, running: false, coding: false, needTurns: 0, codingSince: 0, files: [] };
+  return {
+    topic: "",
+    goal: "",
+    turnLimit: 6,
+    turnsUsed: 0,
+    running: false,
+    coding: false,
+    needTurns: 0,
+    codingSince: 0,
+    files: [],
+    phased: false,
+    phase: null,
+  };
+}
+
+export function phaseParallel(step: PhaseStep): boolean {
+  return step === "read" || step === "code";
+}
+
+export function phaseNumber(step: PhaseStep): number {
+  return step === "read" ? 1 : step === "contract" ? 2 : 3;
+}
+
+export function phaseLabel(step: PhaseStep): string {
+  if (step === "read") return "Đọc tài liệu";
+  if (step === "contract") return "Chốt contract";
+  return "Code song song";
+}
+
+/** Dòng đánh dấu nằm riêng ở đầu một dòng (cho phép **đậm** / # tiêu đề). */
+export function hasMarkLine(text: string, mark: string): boolean {
+  const escaped = mark.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\n)\\s*(?:#{1,6}\\s*)?\\**\\s*${escaped}\\s*\\**\\s*(?::|：|\\.|$|\\n)`, "u").test(String(text ?? ""));
+}
+
+/** Lý do sau dòng `ĐỔI CONTRACT: …`; chuỗi rỗng nếu không có dòng đó. */
+export function contractChange(text: string): string {
+  const match = /(?:^|\n)\s*\**\s*ĐỔI CONTRACT\s*\**\s*[:：]\s*([^\n]*(?:\n(?!\s*\n)[^\n]*){0,8})/u.exec(String(text ?? ""));
+  if (!match) return "";
+  return (match[1] || "").trim().slice(0, 2000) || "không nêu lý do";
+}
+
+/** Bản contract cuối cùng nằm giữa dòng `CONTRACT` và dòng `HẾT CONTRACT`. */
+export function contractBlock(text: string): string {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const start = /^\s*(?:#{1,6}\s*)?\**\s*CONTRACT\s*:?\s*\**\s*$/u;
+  const end = /^\s*(?:#{1,6}\s*)?\**\s*HẾT CONTRACT\s*\**\s*$/u;
+  let found = "";
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!start.test(lines[index] ?? "")) continue;
+    let stop = index + 1;
+    while (stop < lines.length && !end.test(lines[stop] ?? "")) stop += 1;
+    if (stop >= lines.length) break;
+    const body = lines.slice(index + 1, stop).join("\n").trim();
+    if (body) found = body;
+    index = stop;
+  }
+  return found.slice(0, PHASE_CONTRACT_CAP);
+}
+
+export function sanitizePhase(input: unknown): PhaseState | null {
+  if (!input || typeof input !== "object") return null;
+  const raw = input as Partial<PhaseState>;
+  const step: PhaseStep | null = raw.step === "read" || raw.step === "contract" || raw.step === "code" ? raw.step : null;
+  if (!step) return null;
+  const ids = (value: unknown) =>
+    Array.isArray(value)
+      ? [...new Set(value.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 80))].slice(0, 10)
+      : [];
+  const workers = ids(raw.workers);
+  if (!workers.length) return null;
+  const known = (list: string[]) => list.filter((id) => workers.includes(id));
+  const budget = Math.round(Number(raw.budget));
+  const plan = Math.round(Number(raw.plan));
+  return {
+    step,
+    seq: Math.max(0, Math.round(Number(raw.seq) || 0)),
+    workers,
+    done: known(ids(raw.done)),
+    spent: known(ids(raw.spent)),
+    budget: Number.isFinite(budget) ? Math.max(1, Math.min(CODING_TURN_MAX, budget)) : PHASE_READ_TURNS,
+    plan: Number.isFinite(plan) ? Math.max(1, Math.min(CODING_TURN_MAX, plan)) : CODING_TURN_DEFAULT,
+    contract: String(raw.contract ?? "").slice(0, PHASE_CONTRACT_CAP),
+    changes: Math.max(0, Math.min(99, Math.round(Number(raw.changes) || 0))),
+    since: Math.max(0, Math.round(Number(raw.since) || 0)),
+  };
 }
 
 export function briefCap(coding: boolean): number {
@@ -67,6 +193,8 @@ export function sanitizeBrief(input: Partial<ProjectBrief> | null | undefined): 
     needTurns: coding ? Math.max(0, Math.min(CODING_TURN_MAX, Number.isFinite(need) ? need : 0)) : 0,
     codingSince: coding ? Math.max(0, Math.round(Number(input?.codingSince) || 0)) : 0,
     files,
+    phased: coding && Boolean(input?.phased),
+    phase: coding && input?.phased ? sanitizePhase(input?.phase) : null,
   };
 }
 

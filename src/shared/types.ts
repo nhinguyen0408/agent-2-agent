@@ -282,6 +282,17 @@ export type WireGroupTurn = {
   go?: boolean;
 };
 
+export type PhaseReportStatus = "done" | "spent" | "change";
+
+/** Máy có vai báo host: xong pha song song, hết lượt, hoặc xin đổi contract. */
+export type WirePhaseReport = {
+  groupId: string;
+  sessionId: string;
+  seq: number;
+  status: PhaseReportStatus;
+  reason?: string;
+};
+
 export type WireBrief = {
   sessionId: string;
   sessionTitle?: string;
@@ -336,7 +347,7 @@ export type LanApi = {
   send: (peerId: string, text: string, attachmentPath?: string, replyToId?: string) => Promise<void>;
   pickDiscuss: () => Promise<string | null>;
   dialogue: (peerId: string, topic: string, replies: number) => Promise<void>;
-  saveBrief: (peerId: string, patch: { topic: string; goal: string; turnLimit: number; coding?: boolean }) => Promise<AppState>;
+  saveBrief: (peerId: string, patch: { topic: string; goal: string; turnLimit: number; coding?: boolean; phased?: boolean }) => Promise<AppState>;
   pickBriefFiles: () => Promise<string[]>;
   addBriefFiles: (peerId: string, paths: string[]) => Promise<AppState>;
   removeBriefFile: (peerId: string, name: string) => Promise<AppState>;
