@@ -12,6 +12,7 @@ const title: HTMLElement = name;
 const drop: HTMLButtonElement = remove;
 
 let refreshTimer = 0;
+let armTimer = 0;
 
 function paint(file: FileRef): void {
   window.clearInterval(refreshTimer);
@@ -23,9 +24,22 @@ function paint(file: FileRef): void {
   const view = renderPreview(file);
   view.classList.add("preview-fill");
   root.replaceChildren(view);
+  window.clearTimeout(armTimer);
+  drop.textContent = "Xóa file";
+  drop.classList.remove("armed");
   drop.onclick = () => {
     if (!log) return;
-    if (!window.confirm("Xóa file log coding này?")) return;
+    // Bấm 2 lần để xác nhận, thay cho window.confirm (hộp thoại gốc làm mất focus bàn phím trên Windows).
+    if (!drop.classList.contains("armed")) {
+      drop.classList.add("armed");
+      drop.textContent = "Bấm lần nữa để xóa";
+      armTimer = window.setTimeout(() => {
+        drop.classList.remove("armed");
+        drop.textContent = "Xóa file";
+      }, 3000);
+      return;
+    }
+    window.clearTimeout(armTimer);
     void window.lan.deleteCodingLog(file.path).then((ok) => {
       if (!ok) return;
       window.clearInterval(refreshTimer);

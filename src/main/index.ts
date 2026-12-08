@@ -11,7 +11,7 @@ import { allowPreview, attachPreviewProtocol, registerPreviewScheme } from "./pr
 registerPreviewScheme();
 app.setAppUserModelId("local.lanagents.app");
 
-const DISCUSS_EXTENSIONS = ["txt", "md", "markdown", "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "docx", "xlsx", "xls", "csv"];
+const DISCUSS_EXTENSIONS = ["txt", "md", "markdown", "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "jfif", "apng", "pdf", "docx", "xlsx", "xls", "csv"];
 
 const profileArg = process.argv.find((arg) => arg.startsWith("--profile="));
 const profile = (profileArg?.slice("--profile=".length) || "default").replace(/[^a-zA-Z0-9_-]/g, "") || "default";
@@ -544,7 +544,7 @@ if (!gotLock) {
           filters: [
             {
               name: "Xem trước",
-              extensions: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "html", "htm", "md", "markdown", "txt", "log", "csv", "json", "mp3", "wav", "ogg", "m4a", "flac", "mp4", "webm", "mov", "ogv"],
+              extensions: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico", "apng", "jfif", "pjpeg", "pjp", "html", "htm", "md", "markdown", "txt", "log", "csv", "json", "mp3", "wav", "ogg", "m4a", "flac", "mp4", "webm", "mov", "ogv"],
             },
           ],
         });
@@ -559,6 +559,12 @@ if (!gotLock) {
         if (!filePath) return null;
         await core.sendFile(peerId, filePath, true);
         return filePath;
+      });
+      expose(IPC.sendFileData, async (_event, peerId: string, name: string, data: unknown) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        if (typeof peerId !== "string" || !peerId) throw new Error("Chưa chọn máy để gửi.");
+        if (!(data instanceof Uint8Array)) throw new Error("Dữ liệu file không hợp lệ.");
+        return core.sendFileData(peerId, typeof name === "string" ? name : "", Buffer.from(data.buffer, data.byteOffset, data.byteLength));
       });
       expose(IPC.pickCwd, () => choosePath({ properties: ["openDirectory"] }));
       return createWindow();

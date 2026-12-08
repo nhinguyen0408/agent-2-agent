@@ -3121,3 +3121,51 @@ label.access-row span { flex: 0 1 auto; min-width: 0; text-align: left; }
   .sticker-emoji,
   .sticker-word { animation: none; }
 }
+
+#paste-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.line .preview.open-big { position: relative; }
+
+.line .preview.open-big.preview-image img { cursor: zoom-in; }
+
+.open-big-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(29, 29, 31, 0.72);
+  color: #fff;
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.line .preview.open-big:hover .open-big-btn,
+.open-big-btn:focus-visible { opacity: 1; }
+
+.ask-pop { z-index: 60; }
+
+.ask-text {
+  margin: 0;
+  white-space: pre-wrap;
+  line-height: 1.45;
+}
+
+.ask-pop .todo-pop-actions #ask-ok { background: var(--accent); color: white; font-weight: 650; }
+
+.ask-pop .todo-pop-actions #ask-ok:hover { background: var(--accent-press); }
+
+.ask-pop .todo-pop-actions #ask-ok.danger { background: #b42318; }
+
+.ask-pop .todo-pop-actions #ask-ok.danger:hover { background: #912018; }
+
+#preview-delete.armed { background: #b42318; color: #fff; }

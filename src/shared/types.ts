@@ -48,6 +48,7 @@ export const IPC = {
   cliTerminal: "lan:cli-terminal",
   activity: "lan:activity",
   sendFile: "lan:send-file",
+  sendFileData: "lan:send-file-data",
   openPreview: "lan:open-preview",
   showPreview: "lan:show-preview",
   previewFile: "lan:preview-file",
@@ -442,6 +443,8 @@ export type LanApi = {
   cliTerminal: (id: CliId) => Promise<AppState>;
   activity: (peerId: string, patch: ActivityPatch) => Promise<void>;
   sendFile: (peerId: string) => Promise<string | null>;
+  /** Gửi file từ dữ liệu trong bộ nhớ (ảnh dán từ clipboard). Trả về tên file đã lưu ở máy này. */
+  sendFileData: (peerId: string, name: string, data: Uint8Array) => Promise<string>;
   openPreview: () => Promise<FileRef | null>;
   showPreview: (file: FileRef) => Promise<boolean>;
   deleteCodingLog: (filePath: string) => Promise<boolean>;

@@ -1369,6 +1369,17 @@ export class AppCore {
     this.system(peerId, `Đã gửi file ${name} (${formatBytes(data.length)}) sang máy kia.`, ref ?? undefined);
   }
 
+  /** Ảnh/file dán từ clipboard: lưu vào `<thư mục làm việc>/anh-dan/` để máy này xem lại được, rồi gửi như file thường. */
+  async sendFileData(peerId: string, name: string, data: Buffer): Promise<string> {
+    if (!data.length) throw new Error("File rỗng.");
+    if (data.length > MAX_FILE_BYTES) throw new Error(`File lớn hơn ${formatBytes(MAX_FILE_BYTES)}.`);
+    const workDir = this.store.settings.workDir.trim();
+    if (!workDir) throw new Error("Hãy chọn thư mục làm việc trước khi dán ảnh để gửi.");
+    const saved = await saveReceivedFile(path.join(workDir, "anh-dan"), safeFileName(name || "anh-dan.png"), data);
+    await this.sendFile(peerId, saved, true);
+    return path.basename(saved);
+  }
+
   private async onRelayFile(req: http.IncomingMessage, res: http.ServerResponse, peerId: string): Promise<void> {
     if (remoteIp(req) !== "127.0.0.1") {
       sendJson(res, 403, { ok: false, error: "Chỉ máy này mới gửi file đi được." });
@@ -1619,7 +1630,9 @@ export class AppCore {
     });
     socket.on("file-chunk", (body: { id?: string; seq?: number; data?: string }, ack?: (body: { ok: boolean; error?: string }) => void) => {
       const item = pending.get(String(body?.id || ""));
-      const seq = Math.round(Number(body?.seq) || -1);
+      // Không dùng `|| -1`: mảnh đầu tiên có seq = 0 (falsy) sẽ bị đổi thành -1 và luôn bị từ chối.
+      const rawSeq = Number(body?.seq);
+      const seq = Number.isInteger(rawSeq) ? rawSeq : -1;
       const raw = typeof body?.data === "string" ? body.data : "";
       if (!item || seq < 0 || seq >= item.total || !raw || raw.length > 80_000) {
         fail(ack, "Mảnh file không hợp lệ.");

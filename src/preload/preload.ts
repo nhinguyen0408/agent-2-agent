@@ -50,6 +50,7 @@ const api: LanApi = {
   cliTerminal: (id) => ipcRenderer.invoke(IPC.cliTerminal, id) as Promise<AppState>,
   activity: (peerId, patch) => ipcRenderer.invoke(IPC.activity, peerId, patch) as Promise<void>,
   sendFile: (peerId) => ipcRenderer.invoke(IPC.sendFile, peerId) as Promise<string | null>,
+  sendFileData: (peerId, name, data) => ipcRenderer.invoke(IPC.sendFileData, peerId, name, data) as Promise<string>,
   openPreview: () => ipcRenderer.invoke(IPC.openPreview),
   showPreview: (file: FileRef) => ipcRenderer.invoke(IPC.showPreview, file) as Promise<boolean>,
   deleteCodingLog: (filePath: string) => ipcRenderer.invoke(IPC.deleteCodingLog, filePath) as Promise<boolean>,

@@ -76,6 +76,7 @@ declare global {
       cliTerminal: (id: CliId) => Promise<AppState>;
       activity: (peerId: string, patch: { typing?: boolean; replying?: boolean; sessionId?: string }) => Promise<void>;
       sendFile: (peerId: string) => Promise<string | null>;
+      sendFileData: (peerId: string, name: string, data: Uint8Array) => Promise<string>;
       openPreview: () => Promise<FileRef | null>;
       showPreview: (file: FileRef) => Promise<boolean>;
       deleteCodingLog: (filePath: string) => Promise<boolean>;
@@ -365,6 +366,12 @@ function boot(host: HTMLElement): void {
               <span id="attach-name"></span>
               ${iconButton("attach-clear", "x", "Bỏ file đính kèm")}
             </div>
+            <div id="paste-chip" class="attach-chip" hidden>
+              ${icon("file")}
+              <span id="paste-name"></span>
+              ${iconButton("paste-send", "send", "Gửi ảnh vừa dán sang máy kia")}
+              ${iconButton("paste-clear", "x", "Bỏ ảnh vừa dán")}
+            </div>
             <div class="composer-actions">
               ${iconButton("attach", "paperclip", "Đính kèm txt, Markdown, ảnh, PDF, Word hoặc Excel")}
               ${iconButton("emoji", "smile", "Emoji và sticker")}
@@ -450,6 +457,21 @@ function boot(host: HTMLElement): void {
         </div>
       </div>
     </div>
+    <div id="ask-pop" class="todo-pop ask-pop" hidden>
+      <div class="todo-card" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+        <header>
+          <strong id="ask-title">Xác nhận</strong>
+        </header>
+        <p id="ask-text" class="ask-text"></p>
+        <label id="ask-field" hidden>
+          <input id="ask-input" maxlength="120" aria-label="Giá trị" />
+        </label>
+        <div class="todo-pop-actions">
+          <button type="button" id="ask-cancel">Hủy</button>
+          <button type="button" id="ask-ok" class="brief-go">Đồng ý</button>
+        </div>
+      </div>
+    </div>
   `;
   buildAccessDialog(host);
 
@@ -520,6 +542,7 @@ function boot(host: HTMLElement): void {
   let selectedFile = "";
   let filesTimer = 0;
   let filesKey = "";
+  let historyKey = "";
 
   let historyQuery = "";
   let focusLine = "";
@@ -807,11 +830,12 @@ function boot(host: HTMLElement): void {
   }
 
   function underRoot(root: string, target: string): boolean {
-    const base = root.replace(/[\\/]+$/, "");
-    const full = target.replace(/[\\/]+$/, "");
-    if (full.toLowerCase() === base.toLowerCase()) return true;
-    const slash = base.includes("\\") ? "\\" : "/";
-    return full.toLowerCase().startsWith(`${base.toLowerCase()}${slash}`);
+    // Chuẩn hóa dấu phân cách. Với gốc là ổ đĩa (D:\) phần base còn "D:" không chứa "\" nên trước đây
+    // bị so với "/" → mọi thư mục con bị coi là ngoài gốc và bị đóng lại sau mỗi lần làm mới (4 giây).
+    const norm = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const base = norm(root);
+    const full = norm(target);
+    return full === base || full.startsWith(`${base}/`);
   }
 
   function treeRows(files: WorkFile[], depth: number): { file: WorkFile | null; depth: number; label: string }[] {
@@ -903,6 +927,92 @@ function boot(host: HTMLElement): void {
     void guard(async () => {
       const picked = await window.lan.sendFile(peerId);
       if (picked) flash(`Đã gửi file ${picked.split(/[/\\]/).pop()}`);
+    });
+  });
+
+  const PASTE_EXT: Record<string, string> = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/avif": "avif",
+    "image/svg+xml": "svg",
+  };
+
+  function pastedName(file: File, index: number): string {
+    const raw = file.name.trim();
+    // Ảnh chụp màn hình trong clipboard luôn mang tên chung "image.png": đặt tên theo thời gian cho dễ tìm.
+    if (raw && !/^image\.\w+$/i.test(raw)) return raw;
+    const ext = PASTE_EXT[file.type] || raw.split(".").pop() || "png";
+    const now = new Date();
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    return `anh-chup-${stamp}${index ? `-${index + 1}` : ""}.${ext}`;
+  }
+
+  draft.addEventListener("paste", (event) => {
+    const data = event.clipboardData;
+    if (!data) return;
+    const files = Array.from(data.items)
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => Boolean(file));
+    if (!files.length) return;
+    // Excel/Word chép ô kèm ảnh xem trước: có chữ thuần thì giữ cách dán chữ bình thường.
+    if (data.types.includes("text/plain") && files.every((file) => file.type.startsWith("image/"))) return;
+    event.preventDefault();
+    if (!active) {
+      flash("Chọn một máy trước khi dán file để gửi.");
+      return;
+    }
+    // Không dùng window.confirm: trên Windows hộp thoại gốc của Electron làm ô nhập mất focus bàn phím,
+    // gõ tiếp không được. Ảnh dán được giữ ở thanh chờ phía trên ô chat, bấm Gửi hoặc Bỏ.
+    if (!pendingPaste || pendingPaste.peerId !== active) pendingPaste = { peerId: active, items: [] };
+    const start = pendingPaste.items.length;
+    pendingPaste.items.push(...files.map((file, index) => ({ file, name: pastedName(file, start + index) })));
+    paintPasteChip();
+  });
+
+  let pendingPaste: { peerId: string; items: { file: File; name: string }[] } | null = null;
+
+  function paintPasteChip(): void {
+    const chip = must<HTMLElement>("#paste-chip");
+    const items = pendingPaste?.items ?? [];
+    chip.hidden = !items.length;
+    if (!items.length) return;
+    const total = items.reduce((sum, item) => sum + item.file.size, 0);
+    const label = items.length === 1 ? `${items[0].name} (${formatFileSize(total)})` : `${items.length} file vừa dán (${formatFileSize(total)})`;
+    must<HTMLElement>("#paste-name").textContent = `Ảnh dán: ${label}`;
+    must<HTMLElement>("#paste-name").title = items.map((item) => item.name).join("\n");
+  }
+
+  function clearPaste(): void {
+    pendingPaste = null;
+    paintPasteChip();
+    if (!draft.disabled) draft.focus();
+  }
+
+  must<HTMLButtonElement>("#paste-clear").addEventListener("click", () => clearPaste());
+  must<HTMLButtonElement>("#paste-send").addEventListener("click", () => {
+    const batch = pendingPaste;
+    if (!batch?.items.length) return;
+    if (batch.peerId !== active) {
+      flash("Đã đổi máy đang chọn — bỏ ảnh vừa dán, hãy dán lại.");
+      clearPaste();
+      return;
+    }
+    if (must<HTMLButtonElement>("#send-file").disabled) {
+      flash("Chưa gửi file được lúc này (agent đang trả lời hoặc chưa kết nối).");
+      return;
+    }
+    clearPaste();
+    void guard(async () => {
+      for (const item of batch.items) {
+        const bytes = new Uint8Array(await item.file.arrayBuffer());
+        const saved = await window.lan.sendFileData(batch.peerId, item.name, bytes);
+        flash(`Đã gửi file ${saved}`);
+      }
     });
   });
 
@@ -1131,17 +1241,19 @@ function boot(host: HTMLElement): void {
     const message = state.self.provider === "echo"
       ? "Chốt mốc hội thoại? Câu tiếp theo không kèm nội dung phía trên."
       : `Kết thúc phiên ${name}? Hội thoại vẫn nằm trên màn hình. Câu tiếp theo mở phiên mới, không kèm nội dung phía trên.`;
-    if (!window.confirm(message)) return;
     const peerId = active;
-    const sessionId = state.openSession[peerId] || "";
-    if (sessionId) composerReleased.set(sessionId, Date.now());
-    must<HTMLElement>("#session-tools-pop").hidden = true;
-    void guard(async () => {
-      await window.lan.endAgentSession(peerId);
-      draft.disabled = false;
-      draft.placeholder = "Nhắn tiếp phiên mới…";
-      draft.focus();
-    });
+    void (async () => {
+      if (!(await askConfirm(message, "Kết thúc")) || !state) return;
+      const sessionId = state.openSession[peerId] || "";
+      if (sessionId) composerReleased.set(sessionId, Date.now());
+      must<HTMLElement>("#session-tools-pop").hidden = true;
+      void guard(async () => {
+        await window.lan.endAgentSession(peerId);
+        draft.disabled = false;
+        draft.placeholder = "Nhắn tiếp phiên mới…";
+        draft.focus();
+      });
+    })();
   });
 
   window.lan.onState((next) => paint(next));
@@ -3002,6 +3114,13 @@ function boot(host: HTMLElement): void {
 
   messagesEl.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
+    const big = target.closest<HTMLElement>(".open-big");
+    if (big?.dataset.openPath && (target.closest("[data-open-big]") || (big.dataset.openKind === "image" && target.tagName === "IMG"))) {
+      event.preventDefault();
+      const kind = big.dataset.openKind as PreviewKind;
+      showDock({ name: big.dataset.openName || big.dataset.openPath, path: big.dataset.openPath, preview: kind });
+      return;
+    }
     const pick = target.closest<HTMLElement>("[data-pick]");
     if (pick?.dataset.pick) {
       event.preventDefault();
@@ -3100,21 +3219,26 @@ function boot(host: HTMLElement): void {
     if (rename?.dataset.todoRename && state) {
       const task = state.todos.find((item) => item.id === rename.dataset.todoRename);
       if (!task) return;
-      const title = window.prompt("Tên task", task.title);
-      if (title === null) return;
-      void guard(async () => {
-        const next = await window.lan.updateTodo(task.id, { title });
-        paint(next);
-      });
+      void (async () => {
+        const title = await askText("Tên task", task.title);
+        if (title === null) return;
+        void guard(async () => {
+          const next = await window.lan.updateTodo(task.id, { title });
+          paint(next);
+        });
+      })();
       return;
     }
     const remove = target.closest<HTMLButtonElement>("[data-todo-delete]");
     if (remove?.dataset.todoDelete) {
-      if (!window.confirm("Xóa task này?")) return;
-      void guard(async () => {
-        const next = await window.lan.deleteTodo(remove.dataset.todoDelete || "");
-        paint(next);
-      });
+      const todoId = remove.dataset.todoDelete;
+      void (async () => {
+        if (!(await askConfirm("Xóa task này?", "Xóa", true))) return;
+        void guard(async () => {
+          const next = await window.lan.deleteTodo(todoId);
+          paint(next);
+        });
+      })();
     }
   });
 
@@ -3129,6 +3253,66 @@ function boot(host: HTMLElement): void {
   function showDock(file: FileRef): void {
     void guard(() => window.lan.showPreview(file));
   }
+
+  // Hộp xác nhận/nhập trong app thay cho window.confirm/window.prompt:
+  // hộp thoại gốc của Electron làm ô nhập mất focus bàn phím trên Windows, còn window.prompt thì Electron không hỗ trợ.
+  let askDone: ((value: string | null) => void) | null = null;
+
+  function openAsk(opts: { title: string; text: string; ok: string; danger?: boolean; input?: string }): Promise<string | null> {
+    askDone?.(null);
+    const pop = must<HTMLElement>("#ask-pop");
+    const field = must<HTMLElement>("#ask-field");
+    const input = must<HTMLInputElement>("#ask-input");
+    const okBtn = must<HTMLButtonElement>("#ask-ok");
+    const back = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    must<HTMLElement>("#ask-title").textContent = opts.title;
+    const text = must<HTMLElement>("#ask-text");
+    text.textContent = opts.text;
+    text.hidden = !opts.text;
+    okBtn.textContent = opts.ok;
+    okBtn.classList.toggle("danger", Boolean(opts.danger));
+    field.hidden = opts.input === undefined;
+    input.value = opts.input ?? "";
+    pop.hidden = false;
+    if (opts.input !== undefined) {
+      input.focus();
+      input.select();
+    } else okBtn.focus();
+    return new Promise((resolve) => {
+      askDone = (value) => {
+        askDone = null;
+        pop.hidden = true;
+        resolve(value);
+        const target = back && document.contains(back) && !back.closest("#ask-pop") ? back : draft;
+        if (!(target instanceof HTMLTextAreaElement && target.disabled)) target.focus();
+      };
+    });
+  }
+
+  async function askConfirm(text: string, ok = "Đồng ý", danger = false): Promise<boolean> {
+    return (await openAsk({ title: "Xác nhận", text, ok, danger })) !== null;
+  }
+
+  function askText(title: string, value: string): Promise<string | null> {
+    return openAsk({ title, text: "", ok: "Lưu", input: value });
+  }
+
+  must<HTMLButtonElement>("#ask-ok").addEventListener("click", () => {
+    askDone?.(must<HTMLElement>("#ask-field").hidden ? "" : must<HTMLInputElement>("#ask-input").value);
+  });
+  must<HTMLButtonElement>("#ask-cancel").addEventListener("click", () => askDone?.(null));
+  must<HTMLElement>("#ask-pop").addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) askDone?.(null);
+  });
+  must<HTMLElement>("#ask-pop").addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      askDone?.(null);
+    } else if (event.key === "Enter" && !event.isComposing && (event.target as HTMLElement).id === "ask-input") {
+      event.preventDefault();
+      must<HTMLButtonElement>("#ask-ok").click();
+    }
+  });
 
   function closeHistoryMenus(): void {
     for (const pop of Array.from(document.querySelectorAll<HTMLElement>(".history-menu-pop"))) pop.hidden = true;
@@ -3186,7 +3370,6 @@ function boot(host: HTMLElement): void {
       })
       .filter((row) => row.shown)
       .sort((a, b) => b.session.updatedAt - a.session.updatedAt);
-    box.replaceChildren();
     const hold = active ? agentHold(next, active) : null;
     const cancel = must<HTMLButtonElement>("#cancel-agent");
     cancel.hidden = !hold;
@@ -3200,13 +3383,36 @@ function boot(host: HTMLElement): void {
     newer.dataset.tip = groupOpen ? "Phiên mới trong nhóm này" : "Phiên mới với máy đang chọn";
     newer.setAttribute("aria-label", newer.dataset.tip);
     if (!active) {
+      historyKey = "";
       box.replaceChildren(historyNote("Chọn một máy để xem các phiên chat."));
       return;
     }
     if (!rows.length) {
+      historyKey = "";
       box.replaceChildren(historyNote(query ? "Không thấy phiên nào khớp." : "Chưa có phiên. Gửi tin hoặc bấm Phiên mới."));
       return;
     }
+    // Chỉ dựng lại danh sách khi nội dung hiển thị đổi: dựng lại ở mỗi lần đẩy state làm mất menu đang mở và vị trí cuộn.
+    const key = JSON.stringify([
+      openId,
+      hold?.sessionId ?? "",
+      rows.map((row) => [
+        row.session.id,
+        row.session.peerId,
+        row.session.title,
+        row.session.updatedAt,
+        row.lines.length,
+        row.matched?.id ?? "",
+        (row.matched?.text || row.last?.text || "").slice(0, 120),
+        next.unreadSessions.includes(row.session.id),
+        linkedClient(next, row.session),
+      ]),
+    ]);
+    if (key === historyKey && box.querySelector(".history-row")) return;
+    historyKey = key;
+    const menuOpen = box.querySelector<HTMLElement>(".history-menu-pop:not([hidden])")?.closest(".history-row")?.querySelector<HTMLElement>("[data-session]")?.dataset.session ?? "";
+    const scrollTop = box.scrollTop;
+    box.replaceChildren();
     for (const row of rows) {
       const open = document.createElement("button");
       open.type = "button";
@@ -3268,6 +3474,13 @@ function boot(host: HTMLElement): void {
       item.append(open, menu);
       box.append(item);
     }
+    box.scrollTop = scrollTop;
+    if (menuOpen) {
+      const again = Array.from(box.querySelectorAll<HTMLElement>(".history-row")).find((el) => el.querySelector<HTMLElement>("[data-session]")?.dataset.session === menuOpen);
+      const pop = again?.querySelector<HTMLElement>(".history-menu-pop");
+      const toggle = again?.querySelector<HTMLElement>(".history-menu-btn");
+      if (pop && toggle) placeHistoryMenu(pop, toggle);
+    }
   }
 
   must<HTMLInputElement>("#history-query").addEventListener("input", (event) => {
@@ -3303,16 +3516,20 @@ function boot(host: HTMLElement): void {
     const groupId = parseGroupKey(peerId);
     const host = groupId ? current.groups.some((group) => group.id === groupId && group.hostId === current.self.peerId) : false;
     const message = deletePrompt(current, peerId, sessionId, Boolean(groupId), host);
-    if (!window.confirm(message)) return;
-    void guard(() => window.lan.deleteSession(peerId, sessionId));
+    void (async () => {
+      if (!(await askConfirm(message, "Xóa", true))) return;
+      void guard(() => window.lan.deleteSession(peerId, sessionId));
+    })();
   });
   must<HTMLButtonElement>("#delete-group").addEventListener("click", () => {
     const groupId = active ? parseGroupKey(active) : null;
     if (!groupId || !state) return;
     const current = state;
     const host = current.groups.some((group) => group.id === groupId && group.hostId === current.self.peerId);
-    if (!window.confirm(host ? "Xóa nhóm này cho mọi máy?" : "Rời nhóm này?")) return;
-    void guard(() => window.lan.leaveGroup(groupId));
+    void (async () => {
+      if (!(await askConfirm(host ? "Xóa nhóm này cho mọi máy?" : "Rời nhóm này?", host ? "Xóa nhóm" : "Rời nhóm", true))) return;
+      void guard(() => window.lan.leaveGroup(groupId));
+    })();
   });
   must<HTMLElement>("#history-list").addEventListener("click", (event) => {
     const menuBtn = (event.target as HTMLElement).closest<HTMLButtonElement>(".history-menu-btn");
@@ -3333,8 +3550,10 @@ function boot(host: HTMLElement): void {
       const current = state;
       const host = Boolean(groupId && current?.groups.some((group) => group.id === groupId && group.hostId === current.self.peerId));
       const message = current ? deletePrompt(current, peerId, sessionId, Boolean(groupId), host) : "Xóa phiên hội thoại này trên máy này?";
-      if (!window.confirm(message)) return;
-      void guard(() => window.lan.deleteSession(peerId, sessionId));
+      void (async () => {
+        if (!(await askConfirm(message, "Xóa", true))) return;
+        void guard(() => window.lan.deleteSession(peerId, sessionId));
+      })();
       return;
     }
     const edit = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-edit-session]");
@@ -3344,9 +3563,11 @@ function boot(host: HTMLElement): void {
       const sessionId = edit.dataset.editSession;
       if (parseGroupKey(peerId)) {
         const current = state?.sessions.find((item) => item.id === sessionId)?.title || "";
-        const title = window.prompt("Tên phiên", current);
-        if (title === null) return;
-        void guard(() => window.lan.renameSession(peerId, sessionId, title));
+        void (async () => {
+          const title = await askText("Tên phiên", current);
+          if (title === null) return;
+          void guard(() => window.lan.renameSession(peerId, sessionId, title));
+        })();
         return;
       }
       active = peerId;
@@ -3763,7 +3984,24 @@ function renderLine(line: ChatLine, selfId: string): HTMLElement {
     article.append(note);
   }
   const attached = attachment(line);
-  if (attached) article.append(renderPreview(attached));
+  if (attached) {
+    const shown = renderPreview(attached);
+    shown.classList.add("open-big");
+    shown.dataset.openPath = attached.path;
+    shown.dataset.openName = attached.name;
+    shown.dataset.openKind = attached.preview;
+    if (attached.preview === "image") shown.dataset.tip = `Bấm để xem ${attached.name} cỡ lớn`;
+    // Audio/video có nút điều khiển riêng nên không mở khi bấm vào khung; dùng nút “Mở lớn”.
+    const expand = document.createElement("button");
+    expand.type = "button";
+    expand.className = "open-big-btn";
+    expand.dataset.openBig = "1";
+    expand.dataset.tip = `Mở ${attached.name} trong cửa sổ xem file`;
+    expand.setAttribute("aria-label", expand.dataset.tip);
+    expand.textContent = "Mở lớn";
+    shown.append(expand);
+    article.append(shown);
+  }
   return article;
 }
 
