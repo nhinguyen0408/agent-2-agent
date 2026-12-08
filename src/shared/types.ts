@@ -55,6 +55,7 @@ export const IPC = {
   createSession: "lan:create-session",
   openSession: "lan:open-session",
   renameSession: "lan:rename-session",
+  setSessionIntro: "lan:set-session-intro",
   saveBrief: "lan:save-brief",
   pickBriefFiles: "lan:pick-brief-files",
   addBriefFiles: "lan:add-brief-files",
@@ -192,7 +193,15 @@ export type ChatSession = {
   pinned?: boolean;
   cli?: CliLinks;
   contextAfter?: string;
+  /** Mô tả mở đầu của phiên: dùng làm gì, ngữ cảnh, tài liệu ở đâu. Đưa vào prompt mọi lượt. */
+  intro?: string;
 };
+
+export const SESSION_INTRO_CAP = 3000;
+
+export function cleanSessionIntro(value: unknown): string {
+  return String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, SESSION_INTRO_CAP);
+}
 
 export type ChatReplyRef = {
   id: string;
@@ -329,7 +338,7 @@ export type WireGroup = {
   sessionId: string;
   sessionTitle?: string;
   history?: WireChat[];
-  sessions?: { id: string; title: string; createdAt: number; history?: WireChat[] }[];
+  sessions?: { id: string; title: string; createdAt: number; intro?: string; history?: WireChat[] }[];
 };
 
 export type WireGroupTurn = {
@@ -451,6 +460,7 @@ export type LanApi = {
   createSession: (peerId: string) => Promise<AppState>;
   openSession: (peerId: string, sessionId: string) => Promise<AppState>;
   renameSession: (peerId: string, sessionId: string, title: string) => Promise<AppState>;
+  setSessionIntro: (peerId: string, sessionId: string, intro: string) => Promise<AppState>;
   react: (peerId: string, sessionId: string, lineId: string, emoji: string) => Promise<void>;
   sendSticker: (peerId: string, pack: string, id: string) => Promise<void>;
   listStickers: () => Promise<StickerPack[]>;

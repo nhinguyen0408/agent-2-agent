@@ -490,6 +490,10 @@ if (!gotLock) {
         if (!core) throw new Error("App chưa sẵn sàng");
         return core.renameSession(String(peerId), String(sessionId), String(title ?? ""));
       });
+      expose(IPC.setSessionIntro, (_event, peerId: string, sessionId: string, intro: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.setSessionIntro(String(peerId), String(sessionId), String(intro ?? ""));
+      });
       expose(IPC.react, (_event, peerId: string, sessionId: string, lineId: string, emoji: string) => {
         core?.react(String(peerId ?? ""), String(sessionId ?? ""), String(lineId ?? ""), String(emoji ?? ""));
       });
