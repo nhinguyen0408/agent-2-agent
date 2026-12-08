@@ -106,7 +106,7 @@ import {
   cliClientLabel,
   providerLabel,
 } from "../shared/types";
-import { AccessDenied, deniedRoles, denialText, latestRequest } from "../shared/access";
+import { AccessDenied, deniedRoles, latestRequest } from "../shared/access";
 import { AgentHost, CliResumeUnsupported, CliSessionLost, type ModelTurn, type ReplyInput } from "./agents";
 import { CodingWatch, type CodingTrace } from "./codingTerm";
 import { parseCodingLog, type CodingLive, type CodingStep } from "../shared/codingLive";
@@ -1829,31 +1829,11 @@ export class AppCore {
       const roomEarly = groupId ? this.groupById(groupId) : undefined;
       const focusHistory = Boolean(roomEarly && !groupBriefAllowed(roomEarly.members.length));
       const owner = this.selfMentionTurn(bound);
-      const blocked = owner
+      // Regex chỉ gắn cờ các quyền đang tắt mà yêu cầu có thể đụng tới; agent tự đối chiếu với ngữ cảnh (accessCheck trong prompt).
+      // Lệnh thật vượt quyền vẫn bị chặn ở chế độ "command" khi agent chạy tool.
+      const flagged = owner
         ? []
         : deniedRoles(latestRequest(this.modelHistory(bound, "", { focus: focusHistory })), this.store.settings.access, "request");
-      if (blocked.length) {
-        if (loop) {
-          const brief = this.store.briefs[bound];
-          if (brief) brief.running = false;
-        }
-        const text = denialText(blocked);
-        const id = randomUUID();
-        const createdAt = Date.now();
-        this.upsertLine(bound, {
-          id,
-          fromPeerId: this.store.peerId,
-          fromName: this.store.settings.name,
-          kind: "agent",
-          text,
-          pending: false,
-          createdAt,
-        });
-        this.publishAgentSpeech(peerId, bound, id, createdAt, text, groupId, loop);
-        releaseSlot();
-        resolveOut(text);
-        return;
-      }
       const controller = new AbortController();
       this.aborts.set(peerId, controller);
       const coding = Boolean(this.store.briefs[bound]?.coding);
@@ -1915,6 +1895,7 @@ export class AppCore {
             skillDirs,
             skills: skillCatalog(skillDirs),
             access: owner ? null : this.store.settings.access,
+            accessFlags: flagged.map((role) => role.title),
             granted: this.store.settings.access,
             announceAccess: this.shouldAnnounceAccess(bound),
             room: room
