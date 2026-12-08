@@ -7,7 +7,7 @@ import { sanitizeBrief, sanitizeQueue, type ProjectBrief, type QueuedTopic } fro
 import { sanitizeMembers, type GroupRoom } from "../shared/group";
 import { cleanAccess, defaultAccess } from "../shared/access";
 import type { ChatLine, ChatSession, CliLinks, Settings, TodoStatus, TodoTask } from "../shared/types";
-import { normalizeProvider } from "../shared/types";
+import { cleanSessionIntro, normalizeProvider } from "../shared/types";
 
 export type TrustedPeer = {
   name: string;
@@ -413,6 +413,9 @@ function sanitizeSessionMap(raw: Record<string, ChatSession[]>): Record<string, 
       const contextAfter = String(session?.contextAfter ?? "").trim();
       if (SESSION_ID.test(contextAfter)) next.contextAfter = contextAfter;
       else delete next.contextAfter;
+      const intro = cleanSessionIntro(session?.intro);
+      if (intro) next.intro = intro;
+      else delete next.intro;
       return next;
     });
   }

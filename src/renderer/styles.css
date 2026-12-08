@@ -853,6 +853,84 @@ label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 12px; co
 
 #session-title:hover, #session-title:focus { background: var(--bg); border-color: rgba(0, 0, 0, 0.06); }
 
+.session-intro {
+  margin: 0 16px 6px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.session-intro[hidden] { display: none; }
+
+.session-intro-toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-intro-toggle strong { flex: 0 0 auto; font-weight: 650; }
+
+.session-intro-toggle span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-intro.is-empty .session-intro-toggle strong { color: var(--accent); }
+
+.session-intro-edit { padding: 0 10px 8px; }
+
+.session-intro-edit[hidden] { display: none; }
+
+.session-intro-edit textarea {
+  width: 100%;
+  min-height: 96px;
+  resize: vertical;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.session-intro-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.session-intro-actions .brief-meter { margin-right: auto; }
+
+.session-intro-actions button {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.session-intro-actions button:hover { background: #ececf1; }
+
+.session-intro-actions #session-intro-save {
+  background: var(--accent);
+  color: #fff;
+}
+
+.session-intro-actions #session-intro-save:hover { filter: brightness(1.05); }
+
 .chat-head p, #http-snippet {
   margin: 4px 0 0;
   color: var(--muted);

@@ -61,6 +61,8 @@ const api: LanApi = {
   openSession: (peerId, sessionId) => ipcRenderer.invoke(IPC.openSession, peerId, sessionId) as Promise<AppState>,
   renameSession: (peerId, sessionId, title) =>
     ipcRenderer.invoke(IPC.renameSession, peerId, sessionId, title) as Promise<AppState>,
+  setSessionIntro: (peerId, sessionId, intro) =>
+    ipcRenderer.invoke(IPC.setSessionIntro, peerId, sessionId, intro) as Promise<AppState>,
   react: (peerId, sessionId, lineId, emoji) => ipcRenderer.invoke(IPC.react, peerId, sessionId, lineId, emoji) as Promise<void>,
   sendSticker: (peerId, pack, id) => ipcRenderer.invoke(IPC.sendSticker, peerId, pack, id) as Promise<void>,
   listStickers: () => ipcRenderer.invoke(IPC.listStickers) as Promise<StickerPack[]>,

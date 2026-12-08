@@ -2,7 +2,7 @@ import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, T
 import { mergeCodingStep, type CodingLive, type CodingStep, type CodingViewSnap } from "../shared/codingLive";
 import { CODING_ROLES, GROUP_BRIEF_MAX, GROUP_MAX, codingRoleLabel, groupBriefAllowed, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
 import type { AppState, ChatLine, ChatNotice, ChatReplyRef, CliId, CliJob, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
-import { REPLY_WAIT_MS, cliClientLabel, providerLabel } from "../shared/types";
+import { REPLY_WAIT_MS, SESSION_INTRO_CAP, cliClientLabel, providerLabel } from "../shared/types";
 import { fileRef, type PreviewKind } from "../shared/preview";
 import { ACCESS_LEVELS, ACCESS_ROLES, defaultAccess } from "../shared/access";
 import { previewSrc, renderMarkdownHtml, renderPreview } from "./previewView";
@@ -62,6 +62,7 @@ declare global {
       createSession: (peerId: string) => Promise<AppState>;
       openSession: (peerId: string, sessionId: string) => Promise<AppState>;
       renameSession: (peerId: string, sessionId: string, title: string) => Promise<AppState>;
+      setSessionIntro: (peerId: string, sessionId: string, intro: string) => Promise<AppState>;
       react: (peerId: string, sessionId: string, lineId: string, emoji: string) => Promise<void>;
       sendSticker: (peerId: string, pack: string, id: string) => Promise<void>;
       listStickers: () => Promise<StickerPack[]>;
@@ -258,6 +259,20 @@ function boot(host: HTMLElement): void {
               ${iconButton("accept", "check", "Chấp nhận", "", "", "button", "icon-btn ok")}
               ${iconButton("reject", "x", "Từ chối")}
             </span>
+          </div>
+          <div id="session-intro" class="session-intro" hidden>
+            <button id="session-intro-toggle" class="session-intro-toggle" type="button" aria-expanded="false">
+              <strong>Mô tả phiên</strong>
+              <span id="session-intro-preview"></span>
+            </button>
+            <div id="session-intro-edit" class="session-intro-edit" hidden>
+              <textarea id="session-intro-text" rows="6" maxlength="${SESSION_INTRO_CAP}" aria-label="Mô tả phiên" placeholder="Phiên này dùng làm gì: …&#10;Ngữ cảnh: dự án, phạm vi, điều đã chốt …&#10;Tài liệu ở đâu: đường dẫn file trên máy, link …&#10;&#10;Agent của mọi máy trong phiên đọc mô tả này ở mỗi lượt và bám sát nó."></textarea>
+              <div class="session-intro-actions">
+                <span id="session-intro-count" class="brief-meter"></span>
+                <button id="session-intro-cancel" type="button">Đóng</button>
+                <button id="session-intro-save" type="button">Lưu mô tả</button>
+              </div>
+            </div>
           </div>
           <div id="group-bar" class="group-bar" hidden>
             <div id="group-members" class="group-members"></div>
@@ -1873,6 +1888,7 @@ function boot(host: HTMLElement): void {
       "Tin nhắn thường. Gõ @đối phương để gọi agent đó, @me là máy này…",
       waiting.stop || queueDepth > 0 || Boolean(agentHold(next, peer.peerId)),
     );
+    paintIntro(next, sessionId, lines.length);
     paintBrief(sessionId, next.briefs[sessionId], lines, connected, "");
     paintCodingButton(sessionId);
     must<HTMLInputElement>("#brief-topic").placeholder = "Việc hai agent cần bàn";
@@ -1984,6 +2000,7 @@ function boot(host: HTMLElement): void {
       "Nhắn trong nhóm. Gõ @ để gọi agent, @me là máy này…",
       waiting.stop || queueDepth > 0 || Boolean(group.turn && group.turn.left > 0),
     );
+    paintIntro(next, sessionId, lines.length);
     paintBrief(sessionId, next.briefs[sessionId], lines, linked, turnName);
     paintCodingButton(sessionId);
     paintGroupBar(next, group);
@@ -2153,6 +2170,52 @@ function boot(host: HTMLElement): void {
       }
       box.append(row);
     }
+  }
+
+  function setIntroOpen(open: boolean): void {
+    must<HTMLElement>("#session-intro-edit").hidden = !open;
+    must<HTMLButtonElement>("#session-intro-toggle").setAttribute("aria-expanded", String(open));
+    must<HTMLElement>("#session-intro").classList.toggle("is-open", open);
+  }
+
+  function introCount(): void {
+    const area = must<HTMLTextAreaElement>("#session-intro-text");
+    must<HTMLElement>("#session-intro-count").textContent = `${area.value.length}/${SESSION_INTRO_CAP}`;
+  }
+
+  /** Khối mô tả phiên: mở sẵn khi phiên mới chưa có mô tả và chưa có tin, để người dùng đặt ngữ cảnh trước khi hỏi. */
+  function paintIntro(next: AppState, sessionId: string, lineCount: number): void {
+    const box = must<HTMLElement>("#session-intro");
+    const session = next.sessions.find((item) => item.id === sessionId);
+    box.hidden = !session;
+    if (!session) return;
+    const text = session.intro ?? "";
+    const area = must<HTMLTextAreaElement>("#session-intro-text");
+    if (box.dataset.session !== sessionId) {
+      box.dataset.session = sessionId;
+      area.value = text;
+      area.dataset.saved = text;
+      setIntroOpen(!text && lineCount === 0);
+    } else if (document.activeElement !== area && area.value === (area.dataset.saved ?? "")) {
+      area.value = text;
+      area.dataset.saved = text;
+    }
+    const first = text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+    must<HTMLElement>("#session-intro-preview").textContent = first
+      ? first
+      : "Chưa có. Ghi phiên này dùng làm gì, ngữ cảnh, tài liệu ở đâu để agent bám sát.";
+    box.classList.toggle("is-empty", !text);
+    introCount();
+  }
+
+  function saveIntro(): void {
+    if (!active || !state) return;
+    const peerId = active;
+    const sessionId = state.openSession[peerId] || "";
+    const area = must<HTMLTextAreaElement>("#session-intro-text");
+    if (!sessionId || area.value.trim() === (area.dataset.saved ?? "").trim()) return;
+    area.dataset.saved = area.value.trim();
+    void guard(() => window.lan.setSessionIntro(peerId, sessionId, area.value));
   }
 
   function paintBrief(sessionId: string, brief: ProjectBrief | undefined, lines: ChatLine[], connected: boolean, turnName = ""): void {
@@ -3489,6 +3552,26 @@ function boot(host: HTMLElement): void {
     paintHistory(state);
     const sessionId = active ? state.openSession[active] : "";
     if (sessionId) paintMessages(messagesEl, state.transcripts[sessionId] ?? [], state.self.peerId, false, historyQuery, selectedIds);
+  });
+  must<HTMLButtonElement>("#session-intro-toggle").addEventListener("click", () => {
+    const open = must<HTMLElement>("#session-intro-edit").hidden;
+    setIntroOpen(open);
+    if (open) must<HTMLTextAreaElement>("#session-intro-text").focus();
+  });
+  must<HTMLTextAreaElement>("#session-intro-text").addEventListener("input", () => introCount());
+  must<HTMLTextAreaElement>("#session-intro-text").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
+    event.preventDefault();
+    saveIntro();
+    setIntroOpen(false);
+  });
+  must<HTMLButtonElement>("#session-intro-save").addEventListener("click", () => {
+    saveIntro();
+    setIntroOpen(false);
+  });
+  must<HTMLButtonElement>("#session-intro-cancel").addEventListener("click", () => {
+    saveIntro();
+    setIntroOpen(false);
   });
   must<HTMLInputElement>("#session-title").addEventListener("keydown", (event) => {
     if (event.key !== "Enter") return;

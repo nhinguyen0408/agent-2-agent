@@ -57,6 +57,8 @@ export type ReplyInput = {
   resume?: boolean;
   sessionId?: string;
   sessionTitle?: string;
+  /** Mô tả mở đầu của phiên do người dùng đặt: mục đích, ngữ cảnh, nguồn tài liệu. */
+  sessionIntro?: string;
   onTool?: (info: { sessionId: string; steps: CodingStep[] }) => void;
   onTask?: (sessionId: string) => void;
 };
@@ -447,6 +449,7 @@ function conversationPrompt(input: ReplyInput): string {
   if (input.resume) return continuePrompt(input);
   const title = input.sessionTitle?.replace(/\s+/g, " ").trim();
   const body = [
+    introBlock(input),
     briefLead(input),
     castLine(input),
     scopeBlock(input, true),
@@ -538,6 +541,7 @@ function summaryPrompt(input: ReplyInput): string {
 function continuePrompt(input: ReplyInput): string {
   const pace = input.brief?.topic && !input.brief.last ? `Lượt ${input.brief.turn}/${input.brief.limit} của hồ sơ: ${input.brief.topic}` : "";
   return [
+    introBlock(input),
     scopeBlock(input, false),
     accessPrompt(input.access),
     accessTurn(input),
@@ -735,6 +739,22 @@ function sessionIdOf(event: unknown): string {
     return record.thread_id.trim().slice(0, 80);
   }
   return "";
+}
+
+function introBlock(input: ReplyInput): string {
+  const intro = input.sessionIntro?.trim();
+  if (!intro) return "";
+  return [
+    "Mô tả phiên (người dùng đặt cho cả phiên này, áp dụng cho mọi lượt):",
+    "<<<",
+    intro,
+    ">>>",
+    "Bám sát mô tả phiên:",
+    "- Hiểu mọi câu hỏi trong phiên theo đúng mục đích và ngữ cảnh ở trên. Không mở rộng sang chủ đề khác, không kể lại phần ngữ cảnh.",
+    "- Tài liệu, file, đường dẫn hoặc link nêu trong mô tả là nguồn chính. Khi câu hỏi cần tới, đọc đúng nguồn đó trên máy này trước khi trả lời, không đoán nội dung. Nguồn không mở được thì nói rõ.",
+    "- Trả lời ngắn, đi thẳng vào điều được hỏi. Câu hỏi nằm ngoài phạm vi phiên thì trả lời ngắn và nói rõ là ngoài phạm vi.",
+    "",
+  ].join("\n");
 }
 
 function accessCheck(input: ReplyInput): string {

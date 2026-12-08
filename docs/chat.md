@@ -75,6 +75,20 @@ Agent máy A cũng lên tiếng khi tới lượt trong [hội thoại hai agent
 
 Mỗi peer/nhóm có một hàng đợi agent **trên máy đó** (serialize CLI). Tối đa `REPLY_QUEUE_MAX` (5) lượt đang chạy + chờ; vượt thì ghi chú hệ thống và bỏ lượt mới. `@` trùng cùng một tin gọi trong `REPLY_DEBOUNCE_MS` (3 giây) khi đã có lượt chờ thì bỏ. Đổi runtime, thư mục làm việc, hoặc lệnh CLI thì app dừng các tiến trình agent đang chạy.
 
+### Mô tả phiên
+
+Mỗi phiên có một ô **Mô tả phiên** ngay dưới đầu khung chat. Người dùng ghi phiên dùng làm gì, ngữ cảnh, và tài liệu nằm ở đâu (đường dẫn file, link), tối đa 3000 ký tự. Phiên mới chưa có tin nào thì ô này mở sẵn. **Lưu mô tả**, **Đóng** hoặc Ctrl+Enter đều lưu.
+
+Mô tả đồng bộ sang máy kia: chat 1-1 qua trường `intro` của sự kiện `session`, nhóm qua `group-session` và bản chụp nhóm (`WireGroup.sessions[].intro`). Gửi chuỗi rỗng là xoá mô tả. Thiếu trường `intro` là giữ nguyên.
+
+Khi phiên có mô tả, mọi prompt của phiên đó (lượt đầu và lượt nối phiên `--resume`) mở đầu bằng khối "Mô tả phiên", kèm ba quy tắc:
+
+- hiểu câu hỏi theo đúng mục đích và ngữ cảnh của phiên;
+- coi tài liệu nêu trong mô tả là nguồn chính, cần thì đọc đúng nguồn đó, không đoán;
+- trả lời ngắn, đi thẳng vào câu hỏi; câu hỏi ngoài phạm vi thì nói rõ.
+
+Khi bật giới hạn thư mục làm việc, tài liệu nêu trong mô tả phải nằm trong thư mục làm việc thì agent mới đọc được.
+
 Prompt gửi cho Claude, Cursor, Codex và Gemini được dựng từ hội thoại đã lưu của phiên đó. Dòng hệ thống và dòng đang `pending` không đưa vào prompt. Nhóm > 7 máy: prompt thu gọn — khoảng `GROUP_FOCUS_RECENT` (40) tin gần nhất, cộng tin có `@` máy này và cụm quanh người vừa gọi. Cách xếp vai:
 
 - Tin của máy kia giữ đúng vai: người dùng ghi tên người, agent ghi `Tên · agent`. Cả hai thành lượt `user` vì không phải lời của agent máy này.

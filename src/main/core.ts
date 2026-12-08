@@ -103,6 +103,7 @@ import {
   PORT_SPAN,
   REPLY_DEBOUNCE_MS,
   REPLY_QUEUE_MAX,
+  cleanSessionIntro,
   cliClientLabel,
   providerLabel,
 } from "../shared/types";
@@ -1052,7 +1053,7 @@ export class AppCore {
         bound = result.bound;
         respond(result.ack);
       });
-      socket.on("session", (body: { id?: string; title?: string; createdAt?: number }) => {
+      socket.on("session", (body: { id?: string; title?: string; createdAt?: number; intro?: string }) => {
         if (!bound) return;
         this.onRemoteSession(bound, body);
       });
@@ -1194,7 +1195,7 @@ export class AppCore {
       this.system(peerId, `${endpoint.name} đã từ chối kết nối.`);
       socket.disconnect();
     });
-    socket.on("session", (body: { id?: string; title?: string; createdAt?: number }) => this.onRemoteSession(peerId, body));
+    socket.on("session", (body: { id?: string; title?: string; createdAt?: number; intro?: string }) => this.onRemoteSession(peerId, body));
     socket.on("chat", (msg: WireChat) => void this.onWireChat(peerId, msg));
     socket.on("delta", (msg: WireDelta) => this.onWireDelta(peerId, msg));
     socket.on("react", (body: WireReact) => this.onWireReact(peerId, body));
@@ -1915,6 +1916,7 @@ export class AppCore {
             resume: Boolean(link),
             sessionId: link?.id,
             sessionTitle: this.sessionTitle(bound),
+            sessionIntro: this.sessionIntro(bound),
             onTool: (info) => {
               if (!coding || !this.store.briefs[bound]?.running || (this.epochs.get(peerId) ?? 0) !== epoch) return;
               const task = info.sessionId || link?.id || "";
@@ -3254,7 +3256,23 @@ export class AppCore {
       const room = this.groupById(groupId);
       if (room) this.publishGroupSession(room, session, false);
     } else {
-      this.sendTo(peerId, "session", { id: session.id, title: session.title, createdAt: session.createdAt });
+      this.sendTo(peerId, "session", { id: session.id, title: session.title, createdAt: session.createdAt, intro: session.intro ?? "" });
+    }
+    this.scheduleSave();
+    this.pushNow();
+    return this.snapshot();
+  }
+
+  setSessionIntro(peerId: string, sessionId: string, intro: string): AppState {
+    const session = (this.store.sessions[peerId] ?? []).find((item) => item.id === sessionId);
+    if (!session || !this.applySessionIntro(session, String(intro ?? ""))) return this.snapshot();
+    session.updatedAt = Date.now();
+    const groupId = parseGroupKey(peerId);
+    if (groupId) {
+      const room = this.groupById(groupId);
+      if (room) this.publishGroupSession(room, session, false);
+    } else {
+      this.sendTo(peerId, "session", { id: session.id, title: session.title, createdAt: session.createdAt, intro: session.intro ?? "" });
     }
     this.scheduleSave();
     this.pushNow();
@@ -3305,15 +3323,19 @@ export class AppCore {
     return session.id;
   }
 
-  private onRemoteSession(peerId: string, body: { id?: string; title?: string; createdAt?: number }): void {
+  private onRemoteSession(peerId: string, body: { id?: string; title?: string; createdAt?: number; intro?: string }): void {
     if (!body?.id || body.id.length > 80) return;
     const list = this.store.sessions[peerId] ?? [];
     const existing = list.find((session) => session.id === body.id);
     const nextTitle = body.title?.replace(/\s+/g, " ").trim().slice(0, 42);
     if (existing) {
+      let changed = this.applySessionIntro(existing, body.intro);
       if (nextTitle && nextTitle !== existing.title) {
         existing.title = nextTitle;
         existing.pinned = true;
+        changed = true;
+      }
+      if (changed) {
         this.scheduleSave();
         this.pushNow();
       }
@@ -3322,7 +3344,7 @@ export class AppCore {
     const previous = this.store.openSessions[peerId];
     const keepOpen = Boolean(previous && previous !== body.id && (previous === this.replySessions.get(peerId) || this.sessionHasChat(previous)));
     if (!keepOpen) this.foldEmptySession(peerId, body.id);
-    this.addSession(peerId, body.id, body.title);
+    this.applySessionIntro(this.addSession(peerId, body.id, body.title), body.intro);
     const alive = Boolean(previous && (this.store.sessions[peerId] ?? []).some((session) => session.id === previous));
     if (alive && previous !== body.id) {
       this.store.openSessions[peerId] = previous;
@@ -3369,6 +3391,24 @@ export class AppCore {
       if (session) return session.title;
     }
     return "";
+  }
+
+  private sessionIntro(sessionId: string): string {
+    for (const list of Object.values(this.store.sessions)) {
+      const session = list.find((item) => item.id === sessionId);
+      if (session) return session.intro ?? "";
+    }
+    return "";
+  }
+
+  /** Ghi mô tả phiên nhận từ máy khác; undefined = không đổi, chuỗi rỗng = xóa. */
+  private applySessionIntro(session: ChatSession | undefined, intro: unknown): boolean {
+    if (!session || typeof intro !== "string") return false;
+    const clean = cleanSessionIntro(intro);
+    if ((session.intro ?? "") === clean) return false;
+    if (clean) session.intro = clean;
+    else delete session.intro;
+    return true;
   }
 
   private locate(peerId: string, lineId: string): { sessionId: string; line: ChatLine } | undefined {
@@ -4061,7 +4101,7 @@ export class AppCore {
       const id = peerId();
       if (id) this.onGroupSessionNew(id, body);
     });
-    socket.on("group-session", (body: { groupId?: string; id?: string; title?: string; createdAt?: number; open?: boolean }) => {
+    socket.on("group-session", (body: { groupId?: string; id?: string; title?: string; createdAt?: number; open?: boolean; intro?: string }) => {
       const id = peerId();
       if (id) this.onGroupSession(id, body);
     });
@@ -4318,6 +4358,7 @@ export class AppCore {
     for (const item of body.sessions ?? []) {
       if (!item?.id || item.id.length > 80) continue;
       this.adoptSession(key, item.id, item.title);
+      this.applySessionIntro((this.store.sessions[key] ?? []).find((session) => session.id === item.id), item.intro);
       this.ingestGroupHistory(room, item.id, item.history ?? []);
     }
     const sessionId = this.adoptSession(key, body.sessionId, body.sessionTitle || title);
@@ -4363,7 +4404,7 @@ export class AppCore {
     this.openFreshGroupSession(room);
   }
 
-  private onGroupSession(socketPeer: string, body: { groupId?: string; id?: string; title?: string; createdAt?: number; open?: boolean }): void {
+  private onGroupSession(socketPeer: string, body: { groupId?: string; id?: string; title?: string; createdAt?: number; open?: boolean; intro?: string }): void {
     const room = this.groupById(body?.groupId || "");
     if (!room || !body?.id || body.id.length > 80) return;
     const hostHere = room.hostId === this.store.peerId;
@@ -4381,13 +4422,14 @@ export class AppCore {
     this.pushNow();
   }
 
-  private applyGroupSession(room: GroupRoom, body: { id?: string; title?: string; open?: boolean }): void {
+  private applyGroupSession(room: GroupRoom, body: { id?: string; title?: string; open?: boolean; intro?: string }): void {
     if (!body.id) return;
     const key = groupKey(room.id);
     const previous = this.store.openSessions[key];
     const title = body.title?.replace(/\s+/g, " ").trim().slice(0, 42);
     this.adoptSession(key, body.id, title);
     const session = (this.store.sessions[key] ?? []).find((item) => item.id === body.id);
+    this.applySessionIntro(session, body.intro);
     if (session && title) {
       session.title = title;
       if (!body.open) session.pinned = true;
@@ -5262,6 +5304,7 @@ export class AppCore {
       id: session.id,
       title: session.title,
       createdAt: session.createdAt,
+      intro: session.intro ?? "",
       history: this.wireHistory(room, session.id),
     }));
     return {
@@ -5368,6 +5411,7 @@ export class AppCore {
       title: session.title,
       createdAt: session.createdAt,
       open,
+      intro: session.intro ?? "",
     };
     if (room.hostId === this.store.peerId) this.relay(room, "group-session", payload);
     else this.sendTo(room.hostId, "group-session", payload);
