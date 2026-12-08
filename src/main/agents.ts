@@ -45,6 +45,8 @@ export type ReplyInput = {
   skillDirs?: string[];
   skills?: string;
   access?: string[] | null;
+  /** Tên các quyền đang tắt mà yêu cầu vừa nhận có thể đụng tới (regex gắn cờ); agent tự xét theo ngữ cảnh. */
+  accessFlags?: string[];
   granted?: string[] | null;
   announceAccess?: boolean;
   room?: { title: string; members: string };
@@ -450,6 +452,7 @@ function conversationPrompt(input: ReplyInput): string {
     scopeBlock(input, true),
     accessPrompt(input.access),
     accessTurn(input),
+    accessCheck(input),
     "Quy tắc:",
     "- Mỗi máy có một người dùng và một agent riêng. Bạn chỉ là agent của máy mình, không phải người dùng đó và không phải một người chung của cả đoạn chat.",
     "- @Tên gọi agent của máy mang tên đó. @me gọi agent của chính máy đã gửi tin.",
@@ -538,6 +541,7 @@ function continuePrompt(input: ReplyInput): string {
     scopeBlock(input, false),
     accessPrompt(input.access),
     accessTurn(input),
+    accessCheck(input),
     input.coding ? codingPace(input) : "",
     formatHistory(input),
     focusReplyBlock(input),
@@ -731,6 +735,17 @@ function sessionIdOf(event: unknown): string {
     return record.thread_id.trim().slice(0, 80);
   }
   return "";
+}
+
+function accessCheck(input: ReplyInput): string {
+  const flags = (input.accessFlags ?? []).filter(Boolean);
+  if (!flags.length || input.access === null) return "";
+  return [
+    `Tự kiểm tra quyền trước khi làm: tin vừa nhận có chỗ gần với khả năng đang tắt trên máy này (${flags.join(", ")}). Đối chiếu với ngữ cảnh bên gửi đưa ra (chủ đề, file context, các lượt trước) để biết họ thật sự nhờ gì.`,
+    "- Nếu họ chỉ nhắc tới, mô tả quy trình, trích tài liệu, hoặc việc đó do máy khác hay người làm: làm bình thường, không nhắc chuyện quyền.",
+    "- Nếu họ thật sự nhờ máy này làm việc thuộc khả năng đang tắt: không làm phần đó. Nói ngắn gọn phần nào không làm được và vì quyền nào đang tắt, vẫn làm các phần còn lại trong quyền, và gợi ý cách khác nếu có (người dùng máy này tự làm, hoặc máy khác có quyền làm).",
+    "- Không trả lời chỉ bằng một câu từ chối. Lệnh vượt quyền vẫn bị app chặn khi chạy.",
+  ].join("\n");
 }
 
 function accessTurn(input: ReplyInput): string {
