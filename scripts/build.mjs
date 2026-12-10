@@ -27,6 +27,20 @@ export async function build() {
     entryPoints: [path.join(root, "src/preload/preload.ts")],
     outfile: path.join(root, "dist/preload.js"),
   });
+  // Hook duyệt tool của Claude CLI, chạy bằng Electron ở chế độ node (agents.ts → gateHooks).
+  await esbuild.build({
+    ...main,
+    sourcemap: false,
+    entryPoints: [path.join(root, "src/hook/gate.ts")],
+    outfile: path.join(root, "dist/gate.js"),
+  });
+  // Lệnh agent chạy để hỏi chủ máy (agents.ts → AgentHost.askCommand).
+  await esbuild.build({
+    ...main,
+    sourcemap: false,
+    entryPoints: [path.join(root, "src/hook/ask.ts")],
+    outfile: path.join(root, "dist/ask.js"),
+  });
   const page = {
     bundle: true,
     sourcemap: true,

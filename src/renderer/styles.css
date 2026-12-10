@@ -3247,3 +3247,94 @@ label.access-row span { flex: 0 1 auto; min-width: 0; text-align: left; }
 .ask-pop .todo-pop-actions #ask-ok.danger:hover { background: #912018; }
 
 #preview-delete.armed { background: #b42318; color: #fff; }
+
+/* Cổng duyệt tool + ý kiến bổ sung cho agent máy này (paintGate) */
+.gate-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 16px 8px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.gate-dock[hidden] { display: none; }
+.gate-asks { display: flex; flex-direction: column; gap: 8px; }
+.gate-asks:empty { display: none; }
+.gate-ask {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--warn);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gate-ask.level-4 { border-left-color: #d70015; }
+.gate-ask-head { display: flex; align-items: baseline; gap: 8px; }
+.gate-ask-head strong { flex: 1; min-width: 0; }
+.gate-ask-where { color: var(--muted); font-size: 12px; }
+.gate-ask-timer { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+.gate-ask-roles {
+  align-self: flex-start;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.gate-ask.level-4 .gate-ask-roles { color: #d70015; background: rgba(215, 0, 21, 0.1); }
+.gate-ask-detail {
+  margin: 0;
+  max-height: 140px;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  font: 12px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.gate-ask-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.gate-ask-actions .pill-btn.primary { background: var(--accent); color: var(--ink); }
+.gate-ask-actions .pill-btn.primary:hover:not(:disabled) { background: var(--accent-press); }
+.gate-ask-actions .pill-btn.danger { color: #d70015; }
+.gate-ask-actions .pill-btn:disabled { opacity: 0.5; }
+.gate-note { display: flex; gap: 6px; }
+.gate-note[hidden] { display: none; }
+.gate-note input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+}
+.gate-note input:focus { outline: none; border-color: var(--accent); }
+.gate-notes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.gate-notes:empty { display: none; }
+.gate-note-row { display: flex; gap: 8px; font-size: 12px; color: var(--muted); }
+.gate-note-row span:last-child { color: var(--text); white-space: pre-wrap; }
+.gate-note-state { flex: none; }
+.gate-note-row.sent .gate-note-state { color: var(--ok); }
+.gate-ask.question { border-left-color: var(--accent); }
+.gate-ask-question { white-space: pre-wrap; font-size: 14px; }
+.gate-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.gate-ask-reply { display: flex; gap: 6px; }
+.gate-ask-reply input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+}
+.gate-ask-reply input:focus { outline: none; border-color: var(--accent); }
+.gate-ask-reply .pill-btn.primary { background: var(--accent); color: var(--ink); }
+.gate-ask-reply .pill-btn.primary:hover:not(:disabled) { background: var(--accent-press); }
+.gate-ask .pill-btn:disabled, .gate-ask input:disabled { opacity: 0.5; }

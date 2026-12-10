@@ -450,6 +450,9 @@ if (!gotLock) {
         core?.startDialogue(peerId, topic, replies),
       );
       expose(IPC.stop, (_event, peerId: string) => core?.stopTalk(peerId));
+      expose(IPC.gateAnswer, (_event, askId: string, verdict: string) => core?.gateAnswer(String(askId), String(verdict)));
+      expose(IPC.gateNote, (_event, sessionId: string, text: string) => core?.gateNote(String(sessionId), String(text ?? "")));
+      expose(IPC.gateReply, (_event, askId: string, text: string) => core?.gateReply(String(askId), String(text ?? "")));
       expose(IPC.activity, (_event, peerId: string, patch: { typing?: boolean; replying?: boolean }) => {
         core?.notifyActivity(peerId, patch);
       });

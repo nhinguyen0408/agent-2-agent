@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { CodingLive, CodingStep, CodingViewSnap } from "../shared/codingLive";
-import { IPC, type AppState, type ChatNotice, type FileRef, type LanApi, type Settings, type StickerPack } from "../shared/types";
+import { IPC, type AppState, type ChatNotice, type FileRef, type GateVerdict, type LanApi, type Settings, type StickerPack } from "../shared/types";
 
 const api: LanApi = {
   getState: () => ipcRenderer.invoke(IPC.getState) as Promise<AppState>,
@@ -41,6 +41,9 @@ const api: LanApi = {
   deleteTodo: (id) => ipcRenderer.invoke(IPC.deleteTodo, id) as Promise<AppState>,
   endAgentSession: (peerId) => ipcRenderer.invoke(IPC.endAgentSession, peerId) as Promise<AppState>,
   stop: (peerId: string) => ipcRenderer.invoke(IPC.stop, peerId) as Promise<void>,
+  gateAnswer: (askId: string, verdict: GateVerdict) => ipcRenderer.invoke(IPC.gateAnswer, askId, verdict) as Promise<void>,
+  gateNote: (sessionId: string, text: string) => ipcRenderer.invoke(IPC.gateNote, sessionId, text) as Promise<void>,
+  gateReply: (askId: string, text: string) => ipcRenderer.invoke(IPC.gateReply, askId, text) as Promise<void>,
   pickCwd: () => ipcRenderer.invoke(IPC.pickCwd) as Promise<string | null>,
   rescanClis: () => ipcRenderer.invoke(IPC.rescanClis) as Promise<AppState>,
   cliInstall: (id) => ipcRenderer.invoke(IPC.cliInstall, id) as Promise<AppState>,

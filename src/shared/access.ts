@@ -359,9 +359,30 @@ export class AccessDenied extends Error {
   }
 }
 
+/** Đường dẫn lệnh hỏi chủ máy của app (dist/ask.js, wrapper lan-ask.cmd), dạng gạch chéo xuôi. Main đặt lúc khởi động. */
+let localHelpers: string[] = [];
+
+export function setLocalHelpers(paths: string[]): void {
+  localHelpers = paths.filter(Boolean);
+}
+
+/**
+ * Bỏ khỏi mẫu kiểm tra các lệnh gọi app trên chính máy này: curl gửi file (relay-file) và lệnh hỏi chủ máy.
+ * Lệnh hỏi chỉ bỏ phần đối số ngay sau đúng đường dẫn script của app, tới ký tự nối lệnh / chuyển hướng đầu tiên,
+ * nên `… ask.js url "hỏi" ; rm -rf …` vẫn bị xét phần sau dấu `;`. Câu hỏi có chữ "xóa", "push" thì không bị bắt nhầm.
+ */
+export function stripLocalCalls(text: string): string {
+  let out = text.replace(/curl(?:\.exe)?\b[\s\S]{0,240}?127\.0\.0\.1:\d+\/relay-file\/[^\s"']+/gi, "");
+  for (const helper of localHelpers) {
+    const escaped = helper.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`${escaped}(?:[^;&|\`<>$%^\\\\\\n"]|\\\\"|")*`, "gi"), "");
+  }
+  return out;
+}
+
 export function deniedRoles(text: string, enabled: readonly string[] | undefined, mode: "request" | "command"): AccessRole[] {
   const allow = new Set(enabled ?? defaultAccess());
-  const stripped = text.replace(/curl(?:\.exe)?\b[\s\S]{0,240}?127\.0\.0\.1:\d+\/relay-file\/[^\s"']+/gi, "");
+  const stripped = stripLocalCalls(text);
   // Chat tự nhiên: gom khoảng trắng; không hạ Unicode (giữ dấu tiếng Việt cho regex).
   // Request: bỏ thẻ quyền / câu từ chối quyền kẻo "Không: Xóa dữ liệu vĩnh viễn" bị hiểu là yêu cầu xóa.
   const sample = mode === "request" ? stripAccessNoise(stripped).replace(/\s+/g, " ").trim() : stripped;

@@ -1,7 +1,7 @@
 import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, TOPIC_QUEUE_MAX, phaseLabel, phaseNumber, phaseParallel, resultText, type BriefFile, type ProjectBrief, type QueuedTopic } from "../shared/brief";
 import { mergeCodingStep, type CodingLive, type CodingStep, type CodingViewSnap } from "../shared/codingLive";
 import { CODING_ROLES, GROUP_BRIEF_MAX, GROUP_MAX, codingRoleLabel, groupBriefAllowed, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
-import type { AppState, ChatLine, ChatNotice, ChatReplyRef, CliId, CliJob, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
+import type { AppState, ChatLine, GateAsk, GateVerdict, ChatNotice, ChatReplyRef, CliId, CliJob, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
 import { REPLY_WAIT_MS, SESSION_INTRO_CAP, cliClientLabel, providerLabel } from "../shared/types";
 import { fileRef, type PreviewKind } from "../shared/preview";
 import { ACCESS_LEVELS, ACCESS_ROLES, defaultAccess } from "../shared/access";
@@ -68,6 +68,9 @@ declare global {
       listStickers: () => Promise<StickerPack[]>;
       openStickerDir: () => Promise<void>;
       stop: (peerId: string) => Promise<void>;
+      gateAnswer: (askId: string, verdict: GateVerdict) => Promise<void>;
+      gateNote: (sessionId: string, text: string) => Promise<void>;
+      gateReply: (askId: string, text: string) => Promise<void>;
       pickCwd: () => Promise<string | null>;
       rescanClis: () => Promise<AppState>;
       cliInstall: (id: CliId) => Promise<AppState>;
@@ -356,6 +359,14 @@ function boot(host: HTMLElement): void {
             </div>
             <input id="select-request" type="text" maxlength="500" placeholder="Yêu cầu thêm (vd: tổng hợp chi tiết thành 1 prompt để dùng ở client khác)" aria-label="Yêu cầu thêm khi tổng hợp" />
             <button type="button" id="select-cancel" class="select-cancel">Hủy</button>
+          </div>
+          <div id="gate-dock" class="gate-dock" hidden>
+            <div id="gate-asks" class="gate-asks"></div>
+            <form id="gate-note" class="gate-note" hidden>
+              <input id="gate-note-text" type="text" maxlength="2000" autocomplete="off" aria-label="Bổ sung ý kiến cho agent đang chạy" />
+              <button id="gate-note-send" type="submit" class="pill-btn">Bổ sung</button>
+            </form>
+            <ul id="gate-notes" class="gate-notes"></ul>
           </div>
           <form id="composer" class="composer">
             <div id="mention-pop" class="mention-pop" hidden></div>
@@ -1202,6 +1213,45 @@ function boot(host: HTMLElement): void {
     if (!active) return;
     void guard(() => window.lan.stop(active as string));
   });
+  const lockGateCard = (card: HTMLElement) => {
+    card.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach((item) => {
+      item.disabled = true;
+    });
+  };
+  must<HTMLElement>("#gate-asks").addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-verdict], button[data-reply]");
+    const card = button?.closest<HTMLElement>("[data-ask]");
+    if (!button || !card?.dataset.ask) return;
+    const askId = card.dataset.ask;
+    if (button.dataset.verdict) {
+      lockGateCard(card);
+      void guard(() => window.lan.gateAnswer(askId, button.dataset.verdict as GateVerdict));
+      return;
+    }
+    // data-reply: "option" = chọn lựa chọn gợi ý, "text" = gửi ô gõ tay, "skip" = bỏ qua.
+    const input = card.querySelector<HTMLInputElement>("input");
+    const text = button.dataset.reply === "option" ? button.textContent || "" : button.dataset.reply === "text" ? input?.value.trim() || "" : "";
+    if (button.dataset.reply === "text" && !text) {
+      input?.focus();
+      return;
+    }
+    lockGateCard(card);
+    void guard(() => window.lan.gateReply(askId, text));
+  });
+  must<HTMLElement>("#gate-asks").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
+    event.preventDefault();
+    event.target.closest<HTMLElement>("[data-ask]")?.querySelector<HTMLButtonElement>('button[data-reply="text"]')?.click();
+  });
+  must<HTMLFormElement>("#gate-note").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = must<HTMLInputElement>("#gate-note-text");
+    const text = input.value.trim();
+    const sessionId = active && state ? state.openSession[active] ?? "" : "";
+    if (!text || !sessionId) return;
+    input.value = "";
+    void guard(() => window.lan.gateNote(sessionId, text));
+  });
   must<HTMLButtonElement>("#cancel-agent").addEventListener("click", () => {
     if (!active) return;
     void guard(() => window.lan.stop(active as string));
@@ -1332,8 +1382,147 @@ function boot(host: HTMLElement): void {
     paintHistory(next);
     todoIndex = next.todos ?? [];
     paintChat(next);
+    paintGate(next);
     paintTodos(next);
     paintLogs(next.logs);
+  }
+
+  let gateAskKey = "";
+  let gateTimer = 0;
+
+  /** Thẻ duyệt tool + ô bổ sung ý kiến cho agent máy này (main/core.ts → onGate). */
+  function paintGate(next: AppState): void {
+    const gate = next.gate ?? { asks: [], notes: [], runs: [] };
+    const sessionId = active ? next.openSession[active] ?? "" : "";
+    const dock = must<HTMLElement>("#gate-dock");
+    // Thẻ của phiên đang xem lên trước; thẻ phiên khác vẫn hiện để không bị bỏ sót.
+    const asks = [...gate.asks].sort((a, b) => Number(b.sessionId === sessionId) - Number(a.sessionId === sessionId) || a.at - b.at);
+    const key = asks.map((ask) => ask.id).join(",");
+    const list = must<HTMLElement>("#gate-asks");
+    if (key !== gateAskKey) {
+      gateAskKey = key;
+      // Giữ lại thẻ cũ theo id để chữ đang gõ trong ô trả lời không mất khi có thẻ mới.
+      const kept = new Map<string, HTMLElement>();
+      list.querySelectorAll<HTMLElement>("[data-ask]").forEach((card) => kept.set(card.dataset.ask || "", card));
+      list.replaceChildren(...asks.map((ask) => kept.get(ask.id) ?? gateCard(next, ask, sessionId)));
+    }
+    window.clearInterval(gateTimer);
+    if (asks.length) {
+      gateTimer = window.setInterval(() => {
+        list.querySelectorAll<HTMLElement>("[data-until]").forEach((timer) => {
+          timer.textContent = gateClock(Number(timer.dataset.until));
+        });
+      }, 1000);
+    }
+    const run = gate.runs.find((item) => item.sessionId === sessionId);
+    const form = must<HTMLFormElement>("#gate-note");
+    form.hidden = !run;
+    must<HTMLInputElement>("#gate-note-text").placeholder = run?.live
+      ? "Bổ sung ý kiến cho agent đang chạy. Agent nhận ở lần gọi tool kế tiếp…"
+      : "Bổ sung ý kiến. CLI này chỉ nhận khi lượt xong, sẽ gửi thành tin @me…";
+    const notes = gate.notes.filter((note) => note.sessionId === sessionId);
+    must<HTMLElement>("#gate-notes").replaceChildren(
+      ...notes.map((note) => {
+        const row = document.createElement("li");
+        row.className = `gate-note-row ${note.state}`;
+        const status = document.createElement("span");
+        status.className = "gate-note-state";
+        status.textContent = note.state === "sent" ? "Đã chuyển" : note.state === "queued" ? "Gửi khi lượt xong" : "Chờ lần gọi tool";
+        const text = document.createElement("span");
+        text.textContent = note.text;
+        row.append(status, text);
+        return row;
+      }),
+    );
+    dock.hidden = !asks.length && !run && !notes.length;
+  }
+
+  function gateClock(until: number): string {
+    const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+    return `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  }
+
+  function gateCard(next: AppState, ask: GateAsk, sessionId: string): HTMLElement {
+    const card = document.createElement("div");
+    card.className = ask.kind === "question" ? "gate-ask question" : `gate-ask level-${ask.level}`;
+    card.dataset.ask = ask.id;
+    const head = document.createElement("div");
+    head.className = "gate-ask-head";
+    const title = document.createElement("strong");
+    title.textContent = ask.kind === "question" ? "Agent máy này hỏi bạn" : `Agent máy này xin chạy ${ask.tool}`;
+    head.append(title);
+    if (ask.sessionId !== sessionId) {
+      const where = document.createElement("span");
+      where.className = "gate-ask-where";
+      where.textContent = next.sessions.find((item) => item.id === ask.sessionId)?.title || "phiên khác";
+      head.append(where);
+    }
+    const timer = document.createElement("span");
+    timer.className = "gate-ask-timer";
+    timer.dataset.until = String(ask.until);
+    timer.dataset.tip = ask.kind === "question" ? "Hết giờ thì agent tự quyết" : "Hết giờ thì tự từ chối";
+    timer.textContent = gateClock(ask.until);
+    head.append(timer);
+    if (ask.kind === "question") {
+      const question = document.createElement("div");
+      question.className = "gate-ask-question";
+      question.textContent = ask.detail;
+      const choices = document.createElement("div");
+      choices.className = "gate-ask-options";
+      for (const option of ask.options) {
+        const pick = document.createElement("button");
+        pick.type = "button";
+        pick.className = "pill-btn";
+        pick.dataset.reply = "option";
+        pick.textContent = option;
+        choices.append(pick);
+      }
+      const reply = document.createElement("div");
+      reply.className = "gate-ask-reply";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.maxLength = 2000;
+      input.placeholder = ask.options.length ? "Hoặc gõ câu trả lời khác…" : "Gõ câu trả lời…";
+      input.setAttribute("aria-label", "Trả lời agent");
+      const send = document.createElement("button");
+      send.type = "button";
+      send.className = "pill-btn primary";
+      send.dataset.reply = "text";
+      send.textContent = "Trả lời";
+      const skip = document.createElement("button");
+      skip.type = "button";
+      skip.className = "pill-btn";
+      skip.dataset.reply = "skip";
+      skip.dataset.tip = "Để agent tự chọn hướng an toàn nhất";
+      skip.textContent = "Bỏ qua";
+      reply.append(input, send, skip);
+      card.append(head, question, ...(ask.options.length ? [choices] : []), reply);
+      return card;
+    }
+    const roles = document.createElement("div");
+    roles.className = "gate-ask-roles";
+    roles.textContent = `Mức ${ask.level} · ${ask.roles.join(", ")}`;
+    const detail = document.createElement("pre");
+    detail.className = "gate-ask-detail";
+    detail.textContent = ask.detail;
+    const actions = document.createElement("div");
+    actions.className = "gate-ask-actions";
+    const button = (verdict: GateVerdict, label: string, cls: string, tip: string) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = `pill-btn ${cls}`.trim();
+      item.dataset.verdict = verdict;
+      item.dataset.tip = tip;
+      item.textContent = label;
+      return item;
+    };
+    actions.append(
+      button("allow", "Cho phép", "primary", "Chỉ cho phép lệnh này"),
+      button("allow-run", "Cho phép cả lượt", "", "Không hỏi lại các lệnh khác trong lượt trả lời này"),
+      button("deny", "Từ chối", "danger", "Agent bỏ qua lệnh này và làm phần còn lại"),
+    );
+    card.append(head, roles, ...(ask.detail ? [detail] : []), actions);
+    return card;
   }
 
   function paintTodos(next: AppState): void {

@@ -39,6 +39,9 @@ export const IPC = {
   pickDiscuss: "lan:pick-discuss",
   dialogue: "lan:dialogue",
   stop: "lan:stop",
+  gateAnswer: "lan:gate-answer",
+  gateNote: "lan:gate-note",
+  gateReply: "lan:gate-reply",
   pickCwd: "lan:pick-cwd",
   rescanClis: "lan:rescan-clis",
   cliInstall: "lan:cli-install",
@@ -99,6 +102,40 @@ export type ActivityPatch = {
   fromName?: string;
   groupId?: string;
 };
+
+export type GateVerdict = "allow" | "deny" | "allow-run";
+
+/** Thẻ chờ chủ máy: `tool` = agent xin chạy một tool rủi ro; `question` = agent hỏi chủ máy (lệnh curl /agent-ask). */
+export type GateAsk = {
+  id: string;
+  kind: "tool" | "question";
+  peerKey: string;
+  sessionId: string;
+  tool: string;
+  detail: string;
+  /** Câu hỏi: lựa chọn agent gợi ý (có thể rỗng). */
+  options: string[];
+  /** Tên quyền khớp, kèm "(đang tắt)" nếu chưa cấp. */
+  roles: string[];
+  level: number;
+  at: number;
+  until: number;
+};
+
+/** Ý kiến chủ máy gửi thêm cho agent đang chạy. */
+export type GateNote = {
+  id: string;
+  sessionId: string;
+  text: string;
+  at: number;
+  /** waiting: chờ lần gọi tool kế tiếp · sent: đã chèn vào lượt đang chạy · queued: gửi thành tin nhắn cho lượt sau. */
+  state: "waiting" | "sent" | "queued";
+};
+
+/** Lượt agent đang chạy trên máy này. `live`: CLI nhận ý kiến ngay giữa lượt (hook Claude). */
+export type GateRun = { peerKey: string; sessionId: string; live: boolean };
+
+export type GateView = { asks: GateAsk[]; notes: GateNote[]; runs: GateRun[] };
 
 export type PeerActivity = {
   typing: boolean;
@@ -283,6 +320,8 @@ export type AppState = {
   todos: TodoTask[];
   /** Số lượt agent đang chạy + chờ theo peerKey / group:<id>. */
   replyQueues: Record<string, number>;
+  /** Thẻ duyệt tool + ý kiến bổ sung cho agent máy này. */
+  gate: GateView;
   logs: string[];
 };
 
@@ -443,6 +482,12 @@ export type LanApi = {
   deleteTodo: (id: string) => Promise<AppState>;
   endAgentSession: (peerId: string) => Promise<AppState>;
   stop: (peerId: string) => Promise<void>;
+  /** Trả lời thẻ duyệt tool của agent máy này. */
+  gateAnswer: (askId: string, verdict: GateVerdict) => Promise<void>;
+  /** Chủ máy bổ sung ý kiến cho agent máy này đang chạy trong phiên. */
+  gateNote: (sessionId: string, text: string) => Promise<void>;
+  /** Trả lời câu hỏi agent máy này đặt ra (rỗng = bỏ qua, để agent tự quyết). */
+  gateReply: (askId: string, text: string) => Promise<void>;
   pickCwd: () => Promise<string | null>;
   rescanClis: () => Promise<AppState>;
   cliInstall: (id: CliId) => Promise<AppState>;

@@ -99,6 +99,10 @@ import type {
 } from "../shared/types";
 import {
   DEFAULT_PORT,
+  type GateAsk,
+  type GateNote,
+  type GateVerdict,
+  type GateView,
   GROUP_FOCUS_RECENT,
   PORT_SPAN,
   REPLY_DEBOUNCE_MS,
@@ -108,7 +112,7 @@ import {
   providerLabel,
 } from "../shared/types";
 import { AccessDenied, deniedRoles, latestRequest } from "../shared/access";
-import { AgentHost, CliResumeUnsupported, CliSessionLost, type ModelTurn, type ReplyInput } from "./agents";
+import { AgentHost, CliResumeUnsupported, CliSessionLost, GATE_NOTE_MARK, type ModelTurn, type ReplyInput } from "./agents";
 import { CodingWatch, type CodingTrace } from "./codingTerm";
 import { parseCodingLog, type CodingLive, type CodingStep } from "../shared/codingLive";
 import { detectCli, detectLocalClis, installedCliList, parseCliList } from "./cliDetect";
@@ -134,6 +138,51 @@ type BriefRun = {
 };
 
 const RUN_SETTLE_MS = 1500;
+/** Thẻ duyệt tool chờ chủ máy tối đa bấy lâu rồi tự từ chối (hook Claude có timeout 330 s). */
+const GATE_WAIT_MS = 5 * 60_000;
+const GATE_NOTE_MAX = 2000;
+/** Mỗi lần curl hỏi chủ máy chờ tối đa bấy lâu (curl --max-time 70), rồi agent gọi lại. */
+const ASK_POLL_MS = 50_000;
+const ASK_WAIT_MS = 10 * 60_000;
+const ASK_MAX = 5;
+
+/** Một lượt agent đang chạy có cổng duyệt (xem onGate). */
+type GateRunState = {
+  token: string;
+  nonce: string;
+  peerKey: string;
+  sessionId: string;
+  epoch: number;
+  owner: boolean;
+  granted: string[];
+  allowAll: boolean;
+  hooked: boolean;
+  live: boolean;
+  signal: AbortSignal;
+  /** Token trong URL lệnh hỏi chủ máy (khác token hook) và số câu đã hỏi trong lượt. */
+  askToken: string;
+  asked: number;
+  /** Dựng lệnh hỏi chủ máy theo shell của CLI đang chạy (AgentHost.askCommand). */
+  askVia: (url: string, body?: string) => string;
+};
+
+function gateDecision(decision: "allow" | "deny", reason: string): Record<string, unknown> {
+  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason } };
+}
+
+/** Phần đáng xem của tool_input cho thẻ duyệt: lệnh, file, URL… */
+function gateDetail(input: Record<string, unknown>): string {
+  for (const key of ["command", "file_path", "notebook_path", "url", "path", "pattern", "query", "prompt"]) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 1200);
+  }
+  try {
+    return JSON.stringify(input).slice(0, 1200);
+  } catch {
+    return "";
+  }
+}
+
 const MAX_LINES = 200;
 const SEEN_LIMIT = 500;
 const DIALOGUE_CAP = 8;
@@ -169,6 +218,13 @@ export class AppCore {
   private readonly epochs = new Map<string, number>();
   private readonly tails = new Map<string, Promise<void>>();
   private readonly aborts = new Map<string, AbortController>();
+  /** Cổng duyệt tool: token của lượt agent → trạng thái lượt (hook Claude gọi về /agent-gate). */
+  private readonly gateRuns = new Map<string, GateRunState>();
+  /** Thẻ duyệt đang chờ chủ máy bấm. */
+  private readonly gateAsks = new Map<string, { ask: GateAsk; token: string; settle: (verdict: GateVerdict | "timeout") => void }>();
+  private gateNotes: GateNote[] = [];
+  /** Câu agent hỏi chủ máy (lệnh curl /agent-ask), sống qua nhiều lần curl chờ. */
+  private readonly gateQuestions = new Map<string, { ask: GateAsk; token: string; answer: string | null; finish: (text: string) => void; done: Promise<string> }>();
   private readonly codingFileStamp = new Map<string, number>();
   /** Việc của máy này trong pha song song: sessionId → mốc pha và số lượt đã chạy. */
   private readonly phaseWork = new Map<string, { seq: number; turns: number; over: boolean }>();
@@ -390,6 +446,7 @@ export class AppCore {
       nicknames: { ...this.store.nicknames },
       todos: this.store.todos.map((task) => ({ ...task })),
       replyQueues: Object.fromEntries(this.replyDepth),
+      gate: this.gateView(),
       logs: [...this.logs],
     };
   }
@@ -1302,6 +1359,16 @@ export class AppCore {
         await this.onInboxFile(req, res);
         return;
       }
+      const asking = /^\/agent-ask\/([a-f0-9]+)(?:\/([a-f0-9-]+))?$/.exec(url.pathname);
+      if (req.method === "POST" && asking) {
+        await this.onAsk(req, res, asking[1], asking[2] ?? "");
+        return;
+      }
+      const gate = /^\/agent-gate\/(pre|post)$/.exec(url.pathname);
+      if (req.method === "POST" && gate) {
+        await this.onGate(req, res, gate[1] === "post" ? "post" : "pre");
+        return;
+      }
       const relay = /^\/relay-file\/([^/]+)$/.exec(decodeURIComponent(url.pathname));
       if (req.method === "POST" && relay) {
         await this.onRelayFile(req, res, relay[1]);
@@ -1404,6 +1471,309 @@ export class AppCore {
     }
     await this.sendFile(peerId, requested, !this.store.settings.confineWorkDir);
     sendJson(res, 200, { ok: true, name: path.basename(requested) });
+  }
+
+  /** Hook Claude (dist/gate.js) gọi về: pre = xin duyệt tool, post = lấy ý kiến chủ máy vừa gửi thêm. Chỉ nhận từ máy này. */
+  private async onGate(req: http.IncomingMessage, res: http.ServerResponse, stage: "pre" | "post"): Promise<void> {
+    if (remoteIp(req) !== "127.0.0.1") {
+      sendJson(res, 403, { ok: false, error: "Chỉ máy này mới gọi cổng duyệt được." });
+      return;
+    }
+    const run = this.gateRuns.get(bearer(req));
+    let body: Record<string, unknown> = {};
+    try {
+      body = await readJson(req);
+    } catch {
+      body = {};
+    }
+    if (!run) {
+      sendJson(res, 200, stage === "pre" ? gateDecision("deny", "Lượt agent này đã kết thúc hoặc đã bị dừng.") : {});
+      return;
+    }
+    run.hooked = true;
+    if (stage === "post") {
+      sendJson(res, 200, this.gateContext(run));
+      return;
+    }
+    sendJson(res, 200, await this.gatePre(run, body));
+  }
+
+  private async gatePre(run: GateRunState, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if ((this.epochs.get(run.peerKey) ?? 0) !== run.epoch || run.signal.aborted) return gateDecision("deny", "Lượt agent đã bị dừng.");
+    if (run.allowAll) return {};
+    const tool = String(body.tool_name ?? "").slice(0, 120) || "tool";
+    const toolInput = body.tool_input && typeof body.tool_input === "object" ? (body.tool_input as Record<string, unknown>) : {};
+    const blob = JSON.stringify([{ type: "tool_use", name: tool, input: toolInput }]);
+    const granted = new Set(run.granted);
+    // Máy khác gọi: hỏi khi lệnh chạm quyền đang tắt, hoặc quyền mức 3–4 dù đã cấp.
+    // Chủ máy tự gọi (@me): quyền đang tắt mức 1–2 cho chạy (chính chủ yêu cầu), nhưng mức 3–4 vẫn hỏi,
+    // vì agent có thể tự chọn lệnh nguy hiểm mà chủ máy không bảo.
+    const hits = deniedRoles(blob, [], "command").filter((role) => role.level >= 3 || (!run.owner && !granted.has(role.id)));
+    if (!hits.length) return {};
+    const now = Date.now();
+    const ask: GateAsk = {
+      id: randomUUID(),
+      kind: "tool",
+      options: [],
+      peerKey: run.peerKey,
+      sessionId: run.sessionId,
+      tool,
+      detail: gateDetail(toolInput),
+      roles: hits.map((role) => (granted.has(role.id) ? role.title : `${role.title} (đang tắt)`)),
+      level: Math.max(...hits.map((role) => role.level)),
+      at: now,
+      until: now + GATE_WAIT_MS,
+    };
+    const verdict = await new Promise<GateVerdict | "timeout">((resolve) => {
+      let done = false;
+      const settle = (value: GateVerdict | "timeout") => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        run.signal.removeEventListener("abort", onAbort);
+        this.gateAsks.delete(ask.id);
+        this.pushNow();
+        resolve(value);
+      };
+      const timer = setTimeout(() => settle("timeout"), GATE_WAIT_MS);
+      const onAbort = () => settle("deny");
+      run.signal.addEventListener("abort", onAbort, { once: true });
+      this.gateAsks.set(ask.id, { ask, token: run.token, settle });
+      this.pushNow();
+      if (!this.windowFocused) {
+        this.onNotice({
+          peerId: run.peerKey,
+          sessionId: run.sessionId,
+          title: "Agent xin duyệt lệnh",
+          body: `${tool}: ${ask.detail}`.replace(/\s+/g, " ").slice(0, 160),
+        });
+      }
+    });
+    const what = `${tool}${ask.detail ? `: ${ask.detail.replace(/\s+/g, " ").slice(0, 160)}` : ""}`;
+    if (verdict === "allow" || verdict === "allow-run") {
+      if (verdict === "allow-run") run.allowAll = true;
+      this.tell(run.sessionId, run.peerKey, `${verdict === "allow-run" ? "Đã cho phép cả lượt này" : "Đã cho phép"}: ${what}`);
+      return gateDecision("allow", "Chủ máy đã duyệt lệnh này.");
+    }
+    if (run.signal.aborted) return gateDecision("deny", "Lượt agent đã bị dừng.");
+    this.tell(run.sessionId, run.peerKey, `${verdict === "timeout" ? "Hết giờ chờ duyệt, không chạy" : "Đã từ chối"}: ${what}`);
+    // Lý do từ chối đến thẳng agent (PostToolUse không chạy cho lệnh bị chặn), nên kèm luôn ý kiến đang chờ.
+    const notes = this.takeGateNotes(run);
+    const reason =
+      verdict === "timeout"
+        ? `Chủ máy không trả lời trong ${Math.round(GATE_WAIT_MS / 60_000)} phút nên lệnh này không chạy.`
+        : `Chủ máy từ chối lệnh này (${ask.roles.join(", ")}).`;
+    return gateDecision("deny", notes ? `${reason}\n${notes}` : reason);
+  }
+
+  /** Ý kiến chủ máy chưa chuyển → additionalContext của PostToolUse, gắn mã lượt để agent biết là thật. */
+  private gateContext(run: GateRunState): Record<string, unknown> {
+    const text = this.takeGateNotes(run);
+    return text ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: text } } : {};
+  }
+
+  private takeGateNotes(run: GateRunState): string {
+    const fresh = this.gateNotes.filter((note) => note.sessionId === run.sessionId && note.state !== "sent");
+    if (!fresh.length) return "";
+    for (const note of fresh) note.state = "sent";
+    this.pushNow();
+    return fresh.map((note) => `[${GATE_NOTE_MARK} #${run.nonce}] ${note.text}`).join("\n");
+  }
+
+  private openGate(peerKey: string, sessionId: string, epoch: number, owner: boolean, signal: AbortSignal): GateRunState {
+    const run: GateRunState = {
+      token: randomBytes(24).toString("hex"),
+      nonce: randomBytes(4).toString("hex"),
+      peerKey,
+      sessionId,
+      epoch,
+      owner,
+      granted: [...this.store.settings.access],
+      allowAll: false,
+      hooked: false,
+      live: false,
+      askToken: randomBytes(24).toString("hex"),
+      asked: 0,
+      askVia: (url) => url,
+      signal,
+    };
+    this.gateRuns.set(run.token, run);
+    return run;
+  }
+
+  /** Lượt kết thúc: thẻ còn chờ coi như từ chối; ý kiến chưa kịp chuyển thành tin nhắn @me cho lượt sau. */
+  private closeGate(run: GateRunState): void {
+    if (!this.gateRuns.delete(run.token)) return;
+    for (const item of [...this.gateAsks.values()]) if (item.token === run.token) item.settle("deny");
+    for (const item of [...this.gateQuestions.values()]) {
+      if (item.token !== run.token) continue;
+      item.finish("Lượt agent đã kết thúc.");
+      this.gateQuestions.delete(item.ask.id);
+    }
+    if ([...this.gateRuns.values()].some((other) => other.sessionId === run.sessionId)) {
+      this.push();
+      return;
+    }
+    const sent = this.gateNotes.filter((note) => note.sessionId === run.sessionId && note.state === "sent");
+    const left = this.gateNotes.filter((note) => note.sessionId === run.sessionId && note.state !== "sent");
+    this.gateNotes = this.gateNotes.filter((note) => note.sessionId !== run.sessionId);
+    if (sent.length) this.tell(run.sessionId, run.peerKey, `Ý kiến đã chuyển cho agent giữa lượt: ${sent.map((note) => note.text).join(" · ")}`);
+    if (left.length) void this.gateFollowUp(run, left.map((note) => note.text));
+    this.push();
+  }
+
+  private async gateFollowUp(run: GateRunState, texts: string[]): Promise<void> {
+    if (this.store.openSessions[run.peerKey] !== run.sessionId) {
+      this.tell(run.sessionId, run.peerKey, `Ý kiến chưa kịp chuyển cho agent: ${texts.join(" · ")}`);
+      return;
+    }
+    try {
+      await this.sendHuman(run.peerKey, `@me ${texts.join("\n")}`);
+    } catch (err) {
+      this.tell(run.sessionId, run.peerKey, this.recordError("gửi ý kiến bổ sung cho agent", err, "Không gửi được ý kiến bổ sung."));
+    }
+  }
+
+  private gateView(): GateView {
+    return {
+      asks: [
+        ...[...this.gateAsks.values()].map((item) => ({ ...item.ask, roles: [...item.ask.roles] })),
+        ...[...this.gateQuestions.values()].filter((item) => item.answer === null).map((item) => ({ ...item.ask, options: [...item.ask.options] })),
+      ],
+      notes: this.gateNotes.map((note) => ({ ...note })),
+      runs: [...this.gateRuns.values()].map((run) => ({ peerKey: run.peerKey, sessionId: run.sessionId, live: run.live })),
+    };
+  }
+
+  gateAnswer(askId: string, verdict: string): void {
+    const item = this.gateAsks.get(askId);
+    if (!item) return;
+    item.settle(verdict === "allow" || verdict === "allow-run" ? verdict : "deny");
+  }
+
+  /**
+   * Agent hỏi chủ máy: POST /agent-ask/<askToken> (body = câu hỏi), hoặc /agent-ask/<askToken>/<id> để chờ tiếp.
+   * Mỗi lần chờ tối đa ASK_POLL_MS rồi trả "CHƯA TRẢ LỜI" kèm lệnh gọi lại, để không vượt timeout lệnh shell của CLI.
+   * Trả text thuần vì agent đọc thẳng output của curl.
+   */
+  private async onAsk(req: http.IncomingMessage, res: http.ServerResponse, askToken: string, questionId: string): Promise<void> {
+    const plain = (status: number, text: string) => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
+      res.end(`${text}\n`);
+    };
+    if (remoteIp(req) !== "127.0.0.1") {
+      plain(403, "Chỉ máy này mới hỏi được.");
+      return;
+    }
+    const raw = (await readBody(req, 16_000)).toString("utf8").replace(/^﻿/, "").trim();
+    const run = [...this.gateRuns.values()].find((item) => item.askToken === askToken);
+    if (!run) {
+      plain(200, "Lượt agent đã kết thúc. Không hỏi nữa.");
+      return;
+    }
+    let question = questionId ? this.gateQuestions.get(questionId) : undefined;
+    if (questionId && (!question || question.token !== run.token)) {
+      plain(200, "Câu hỏi này không còn. Tự chọn hướng an toàn nhất, làm tiếp và nói rõ giả định.");
+      return;
+    }
+    if (!question) {
+      if (!raw) {
+        plain(400, "Thiếu câu hỏi.");
+        return;
+      }
+      if (run.asked >= ASK_MAX) {
+        plain(200, `Đã hỏi đủ ${ASK_MAX} câu trong lượt này. Tự quyết phần còn lại và nói rõ giả định.`);
+        return;
+      }
+      run.asked += 1;
+      question = this.openQuestion(run, raw);
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const waited = await Promise.race([
+      question.done,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ASK_POLL_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (waited === null) {
+      const again = run.askVia(`http://127.0.0.1:${this.port}/agent-ask/${askToken}/${question.ask.id}`);
+      plain(200, `CHƯA TRẢ LỜI. Chủ máy chưa trả lời. Chạy đúng lệnh này để chờ tiếp: ${again}`);
+      return;
+    }
+    plain(200, waited);
+  }
+
+  private openQuestion(run: GateRunState, raw: string) {
+    const parts = raw
+      .replace(/\s+/g, " ")
+      .split(/\s+\/\/\s+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const now = Date.now();
+    const ask: GateAsk = {
+      id: randomUUID(),
+      kind: "question",
+      peerKey: run.peerKey,
+      sessionId: run.sessionId,
+      tool: "",
+      detail: (parts[0] || raw).slice(0, 1500),
+      options: parts.slice(1, 7).map((option) => option.slice(0, 200)),
+      roles: [],
+      level: 0,
+      at: now,
+      until: now + ASK_WAIT_MS,
+    };
+    let resolveDone: (text: string) => void = () => undefined;
+    const done = new Promise<string>((resolve) => {
+      resolveDone = resolve;
+    });
+    const entry = {
+      ask,
+      token: run.token,
+      answer: null as string | null,
+      done,
+      // Câu đã trả lời vẫn giữ tới hết lượt: curl chờ tiếp ngay lúc vừa trả lời vẫn lấy được câu trả lời.
+      finish: (text: string) => {
+        if (entry.answer !== null) return;
+        entry.answer = text;
+        clearTimeout(timer);
+        this.pushNow();
+        resolveDone(text);
+      },
+    };
+    const timer = setTimeout(
+      () => entry.finish(`CHỦ MÁY KHÔNG TRẢ LỜI SAU ${Math.round(ASK_WAIT_MS / 60_000)} PHÚT. Tự chọn hướng an toàn nhất, làm tiếp và nói rõ giả định.`),
+      ASK_WAIT_MS,
+    );
+    this.gateQuestions.set(ask.id, entry);
+    this.pushNow();
+    if (!this.windowFocused) {
+      this.onNotice({ peerId: run.peerKey, sessionId: run.sessionId, title: "Agent đang hỏi bạn", body: ask.detail.slice(0, 160) });
+    }
+    return entry;
+  }
+
+  /** Chủ máy trả lời câu agent hỏi. Rỗng = bỏ qua, để agent tự quyết. */
+  gateReply(askId: string, text: string): void {
+    const item = this.gateQuestions.get(askId);
+    if (!item || item.answer !== null) return;
+    const clean = text.replace(/\r/g, "").trim().slice(0, GATE_NOTE_MAX);
+    const run = [...this.gateRuns.values()].find((other) => other.token === item.token);
+    if (run) {
+      this.tell(run.sessionId, run.peerKey, `Agent hỏi: ${item.ask.detail}\n${clean ? `Đã trả lời: ${clean}` : "Đã bỏ qua, để agent tự quyết."}`);
+    }
+    item.finish(clean ? `CHỦ MÁY TRẢ LỜI: ${clean}` : "CHỦ MÁY BỎ QUA CÂU HỎI. Tự chọn hướng an toàn nhất, làm tiếp và nói rõ giả định.");
+  }
+
+  gateNote(sessionId: string, text: string): void {
+    const clean = text.replace(/\r/g, "").trim().slice(0, GATE_NOTE_MAX);
+    if (!clean) return;
+    const run = [...this.gateRuns.values()].find((item) => item.sessionId === sessionId);
+    if (!run) throw new Error("Agent máy này không còn chạy trong phiên này. Gõ vào ô chat để gửi lượt mới.");
+    this.gateNotes.push({ id: randomUUID(), sessionId, text: clean, at: Date.now(), state: run.live ? "waiting" : "queued" });
+    this.pushNow();
   }
 
   private async onInboxFile(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -1837,6 +2207,10 @@ export class AppCore {
         : deniedRoles(latestRequest(this.modelHistory(bound, "", { focus: focusHistory })), this.store.settings.access, "request");
       const controller = new AbortController();
       this.aborts.set(peerId, controller);
+      // Cổng duyệt tool + ý kiến chủ máy giữa lượt (hook Claude). CLI khác vẫn có lượt để nhận ý kiến cho lượt sau.
+      const gateRun = this.openGate(peerId, bound, epoch, owner, controller.signal);
+      const askProvider = this.store.settings.provider;
+      gateRun.askVia = (url, body) => this.agents.askCommand(askProvider, url, body);
       const coding = Boolean(this.store.briefs[bound]?.coding);
       this.replySessions.set(peerId, bound);
       const id = randomUUID();
@@ -1917,6 +2291,25 @@ export class AppCore {
             sessionId: link?.id,
             sessionTitle: this.sessionTitle(bound),
             sessionIntro: this.sessionIntro(bound),
+            ask:
+              provider === "echo"
+                ? undefined
+                : { command: (body) => gateRun.askVia(`http://127.0.0.1:${this.port}/agent-ask/${gateRun.askToken}`, body) },
+            gate:
+              provider === "claude-cli"
+                ? {
+                    url: `http://127.0.0.1:${this.port}/agent-gate`,
+                    token: gateRun.token,
+                    nonce: gateRun.nonce,
+                    askAll: !owner && !this.store.settings.access.includes("read-search"),
+                    hooked: () => gateRun.hooked,
+                    live: (on) => {
+                      if (gateRun.live === on) return;
+                      gateRun.live = on;
+                      this.push();
+                    },
+                  }
+                : undefined,
             onTool: (info) => {
               if (!coding || !this.store.briefs[bound]?.running || (this.epochs.get(peerId) ?? 0) !== epoch) return;
               const task = info.sessionId || link?.id || "";
@@ -2017,6 +2410,7 @@ export class AppCore {
         if (this.replySessions.get(peerId) === bound) this.replySessions.delete(peerId);
         this.notifyActivity(peerId, { replying: false, sessionId: bound });
         if (this.aborts.get(peerId) === controller) this.aborts.delete(peerId);
+        this.closeGate(gateRun);
       }
     };
     const prev = this.tails.get(peerId) ?? Promise.resolve();

@@ -128,6 +128,35 @@ Prompt nằm trên stdin, không phải đối số.
 
 Cờ không nhận thì thử cách sau. Thiếu lệnh thì báo cài Claude Code và chạy `claude auth login`.
 
+Mỗi bộ cờ trên được thử trước với `--settings <userData>/gate/claude-hooks.json` (cổng duyệt, xem mục dưới). CLI không nhận `--settings` thì rơi về bộ cờ thường, và lượt đó không có cổng duyệt.
+
+## Duyệt lệnh và bổ sung ý kiến giữa lượt
+
+Agent vẫn chạy với cờ bỏ qua bước duyệt của CLI. Cổng duyệt thêm một lớp riêng của app, hiện chỉ cho **Claude CLI** (hook `PreToolUse`/`PostToolUse`). Thẻ duyệt hiện cho **chủ máy đang chạy agent**, không gửi sang máy kia.
+
+**Cách chạy.** `core.ts` mở một lượt cổng cho mỗi lượt agent (`openGate`), với token và mã `nonce` ngẫu nhiên. `agents.ts` truyền `LAN_GATE_URL` và `LAN_GATE_TOKEN` qua env cho tiến trình claude. File hooks chạy `dist/gate.js` bằng chính Electron (`ELECTRON_RUN_AS_NODE=1`). Biến này chỉ đặt trong lệnh hook, không đặt cho cả tiến trình claude. `gate.js` POST input của hook về `POST /agent-gate/pre|post`. Route này chỉ nhận từ `127.0.0.1` và đúng token, rồi in câu trả lời của app ra stdout.
+
+**Khi nào hỏi.** Tool `Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit|WebFetch|WebSearch|Task|mcp__*` đi qua hook. Nếu quyền "Đọc và tìm kiếm sâu" đang tắt thì mọi tool đều đi qua. App dựng blob tool như `toolBlob` rồi chạy `deniedRoles(…, "command")`. App chỉ hỏi khi lệnh khớp quyền **đang tắt**, hoặc quyền **mức 3–4** dù đã cấp. Các trường hợp còn lại chạy luôn. Lượt mà chủ máy tự gọi (`@me`): quyền đang tắt mức 1–2 cho chạy luôn, nhưng lệnh mức 3–4 vẫn hỏi.
+
+**Thẻ duyệt** hiện trên khung soạn tin (`#gate-dock`): tên tool, quyền khớp, lệnh/file, và đồng hồ 5 phút. Cửa sổ không focus thì có thêm thông báo hệ điều hành.
+- **Cho phép**: hook trả `allow`.
+- **Cho phép cả lượt**: không hỏi lại trong lượt này.
+- **Từ chối**, hết giờ, hoặc bấm Dừng: hook trả `deny` kèm lý do. Agent được dặn không lách bằng lệnh khác cùng tác dụng.
+
+Mỗi quyết định ghi một dòng hệ thống cục bộ (`Đã cho phép: …` / `Đã từ chối: …`).
+
+Khi có cổng, chặn theo stream (`AccessDenied`) **không** giết tiến trình nữa, vì chủ máy quyết ở hook. Nếu hook chưa gọi về lần nào trong lượt, sau `GATE_SILENCE_MS` (4 s) kể từ lệnh vượt quyền, app coi như CLI bỏ qua hook và chặn như cũ. `gate.js` không liên lạc được app ở bước `pre` thì từ chối.
+
+**Bổ sung ý kiến.** Khi agent máy này đang chạy trong phiên đang xem, dưới thẻ duyệt có ô *Bổ sung*. Ý kiến được chèn vào lượt đang chạy qua `additionalContext` của `PostToolUse` sau lần gọi tool kế tiếp. Nếu lệnh bị từ chối, ý kiến đi kèm trong lý do từ chối. Ý kiến có dạng `[GHI CHÚ CHỦ MÁY #<nonce>] …`, và prompt (`gateBlock`) nêu trước mã đó để agent biết đây là lời chủ máy chứ không phải prompt injection. Ý kiến chưa kịp chuyển khi lượt xong (agent không gọi thêm tool, hoặc CLI khác Claude) được gửi thành tin `@me …` cho lượt sau. Nếu phiên đó không còn mở thì ghi thành dòng hệ thống.
+
+**Agent hỏi chủ máy.** Ngoài coding mode, prompt (`askBlock`) cho mọi CLI một lệnh hỏi chủ máy. Agent chỉ dùng khi thật sự không làm tiếp được nếu thiếu ý chủ máy. Claude ở chế độ `-p` không có tool hỏi người dùng (`AskUserQuestion`), nên app tự làm lệnh này. Lệnh không dùng `curl`, vì `curl.exe` trên Windows đọc đối số theo bảng mã ANSI nên mất dấu tiếng Việt. Thay vào đó là `dist/ask.js` chạy bằng Electron ở chế độ node:
+- Claude (bash), và mọi CLI trên mac: `ELECTRON_RUN_AS_NODE=1 "<app>" "<ask.js>" <url> "câu hỏi // lựa chọn …"`.
+- CLI khác trên Windows (PowerShell): `& "<userData>/gate/lan-ask.cmd" <url> "…"`.
+
+`url` là `POST /agent-ask/<askToken>`: chỉ nhận từ `127.0.0.1`, token riêng cho mỗi lượt. Thẻ câu hỏi hiện ở `#gate-dock`, có nút cho từng lựa chọn, ô gõ tay, nút **Trả lời** và **Bỏ qua**. Mỗi lần gọi, request chờ tối đa `ASK_POLL_MS` (50 s). Chưa có trả lời thì trả `CHƯA TRẢ LỜI` kèm lệnh chờ tiếp (`/agent-ask/<askToken>/<id>`), để không vượt timeout lệnh shell của CLI. Sau 10 phút, hoặc khi chủ máy bỏ qua, agent được dặn tự chọn hướng an toàn nhất và nói rõ giả định. Mỗi lượt hỏi tối đa 5 câu. Câu hỏi và câu trả lời được ghi thành dòng hệ thống cục bộ.
+
+`stripLocalCalls()` trong `access.ts` bỏ khỏi mẫu kiểm tra quyền phần đối số đứng ngay sau đường dẫn script hỏi (do `setLocalHelpers` đăng ký), tới ký tự nối lệnh đầu tiên (`; & | \` $ % ^ < >`). Vì vậy câu hỏi có chữ "xóa" hay "push" không bị bắt nhầm, còn lệnh nối phía sau vẫn bị xét.
+
 ### Cursor
 
 Lệnh mặc định là `agent`. App gọi thẳng `node.exe` và `index.js` của Cursor CLI khi tìm thấy, nên không đi qua PowerShell. App thử:
@@ -294,6 +323,8 @@ curl -X POST http://IP:CONG/trigger ^
 Lượt này không mở hội thoại hai agent. Phía gọi từ chính app chờ đến khi agent trả lời xong.
 
 `GET /identity` và `GET /peers` không cần token. Chúng phục vụ dò máy, không ghi vào chat.
+
+`POST /agent-gate/pre` và `POST /agent-gate/post` chỉ dành cho hook của Claude trên chính máy này: chỉ nhận từ `127.0.0.1`, cần Bearer token của lượt agent đang chạy. Xem mục *Duyệt lệnh và bổ sung ý kiến giữa lượt*.
 
 ## Emoji, reaction và sticker
 

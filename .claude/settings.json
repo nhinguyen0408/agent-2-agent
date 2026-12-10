@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(grep -n \"socket.on\\(\\\\|\\\\.on\\(\\\\\"\\\\|createServer\\\\|new Server\\\\|io\\(\\\\|cors\\\\|maxHttpBufferSize\\\\|allowRequest\\\\|pathname\\\\|url ===\\\\|startsWith\\(\\\\\"/\\\\|randomBytes\\\\|randomUUID\\\\|timingSafe\\\\|token ===\\\\|token !==\\\\|\\\\.token\\\\b\" src/main/core.ts)",
+      "Bash(wc -l src/main/*.ts src/shared/*.ts src/shared/*.json)",
+      "Bash(awk 'NR>=111 && NR<=500' renderer.ts)",
+      "Bash(grep -n '\\\\${')"
+    ]
+  }
+}
