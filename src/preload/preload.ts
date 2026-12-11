@@ -1,6 +1,19 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { CodingLive, CodingStep, CodingViewSnap } from "../shared/codingLive";
-import { IPC, type AppState, type ChatNotice, type FileRef, type GateVerdict, type LanApi, type Settings, type StickerPack } from "../shared/types";
+import {
+  IPC,
+  type AppState,
+  type ChatNotice,
+  type CliHistoryRecent,
+  type CliHistoryRef,
+  type CliHistoryRunEvent,
+  type CliHistorySession,
+  type FileRef,
+  type GateVerdict,
+  type LanApi,
+  type Settings,
+  type StickerPack,
+} from "../shared/types";
 
 const api: LanApi = {
   getState: () => ipcRenderer.invoke(IPC.getState) as Promise<AppState>,
@@ -70,6 +83,17 @@ const api: LanApi = {
   sendSticker: (peerId, pack, id) => ipcRenderer.invoke(IPC.sendSticker, peerId, pack, id) as Promise<void>,
   listStickers: () => ipcRenderer.invoke(IPC.listStickers) as Promise<StickerPack[]>,
   openStickerDir: () => ipcRenderer.invoke(IPC.openStickerDir) as Promise<void>,
+  listCliHistory: () => ipcRenderer.invoke(IPC.listCliHistory) as Promise<CliHistorySession[]>,
+  shareCliHistory: (peerId: string, ref: CliHistoryRef) => ipcRenderer.invoke(IPC.shareCliHistory, peerId, ref) as Promise<void>,
+  recentCliHistory: (ref: CliHistoryRef) => ipcRenderer.invoke(IPC.recentCliHistory, ref) as Promise<CliHistoryRecent>,
+  runCliHistory: (runId: string, ref: CliHistoryRef, text: string) => ipcRenderer.invoke(IPC.runCliHistory, runId, ref, text) as Promise<void>,
+  stopCliHistory: (runId: string) => ipcRenderer.invoke(IPC.stopCliHistory, runId) as Promise<void>,
+  openCliTerminal: (ref: CliHistoryRef) => ipcRenderer.invoke(IPC.openCliTerminal, ref) as Promise<void>,
+  onCliHistoryRun: (listener) => {
+    const wrapped = (_event: unknown, event: CliHistoryRunEvent) => listener(event);
+    ipcRenderer.on(IPC.cliHistoryRun, wrapped);
+    return () => ipcRenderer.removeListener(IPC.cliHistoryRun, wrapped);
+  },
   onState: (listener) => {
     const wrapped = (_event: unknown, state: AppState) => listener(state);
     ipcRenderer.on(IPC.state, wrapped);

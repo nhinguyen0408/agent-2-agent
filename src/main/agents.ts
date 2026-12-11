@@ -56,6 +56,12 @@ export type ReplyInput = {
   summary?: { title: string; sessionId: string; mode?: "detail" | "brief" | "todo"; request?: string };
   resume?: boolean;
   sessionId?: string;
+  /** Chạy lượt này bằng CLI khác với cài đặt (nhắn tiếp một phiên CLI có sẵn trên máy). */
+  provider?: ProviderId;
+  /** Thư mục chạy CLI cho lượt này, thay cho thư mục làm việc trong cài đặt (thư mục của phiên CLI được nối lại). */
+  cwd?: string;
+  /** Gửi nguyên văn chữ này làm prompt, không bọc khung của app: mở phiên trong client thấy đúng câu người dùng gõ. */
+  rawPrompt?: string;
   sessionTitle?: string;
   /** Mô tả mở đầu của phiên do người dùng đặt: mục đích, ngữ cảnh, nguồn tài liệu. */
   sessionIntro?: string;
@@ -205,11 +211,13 @@ export class AgentHost {
 
   async reply(input: ReplyInput): Promise<AgentResult> {
     if (input.signal.aborted) throw abortError();
-    const settings = this.settings();
-    if (settings.provider === "echo") return { text: await echoReply(input), sessionId: "" };
-    if (settings.provider === "claude-cli") return this.claudeCli(input, settings);
-    if (settings.provider === "codex-cli") return this.codexCli(input, settings);
-    if (settings.provider === "gemini-cli") return this.geminiCli(input, settings);
+    const base = this.settings();
+    const settings = input.cwd ? { ...base, workDir: input.cwd } : base;
+    const provider = input.provider ?? settings.provider;
+    if (provider === "echo") return { text: await echoReply(input), sessionId: "" };
+    if (provider === "claude-cli") return this.claudeCli(input, settings);
+    if (provider === "codex-cli") return this.codexCli(input, settings);
+    if (provider === "gemini-cli") return this.geminiCli(input, settings);
     return this.cursorCli(input, settings);
   }
 
@@ -566,6 +574,7 @@ export class AgentHost {
 }
 
 function conversationPrompt(input: ReplyInput): string {
+  if (input.rawPrompt?.trim()) return input.rawPrompt.trim();
   if (input.summary) return summaryPrompt(input);
   if (input.resume) return continuePrompt(input);
   const title = input.sessionTitle?.replace(/\s+/g, " ").trim();

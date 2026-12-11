@@ -302,6 +302,30 @@ curl.exe -s -H "Content-Type: text/plain; charset=utf-8" --data-binary "ĐƯỜN
 
 **Xem file** mở hộp chọn rồi hiện cửa sổ riêng, kéo và đổi kích thước được. Bấm file khác thì cửa sổ đó đổi nội dung. Danh sách trong **Thư mục làm việc** cũng mở cửa sổ đó với ảnh, HTML, Markdown, âm thanh và video. Loại khác thì báo *Loại file này chưa xem trước được.*
 
+## Phiên chat local của CLI
+
+Nút đồng hồ trên thanh soạn tin mở danh sách phiên chat có sẵn trên máy này (`main/cliHistory.ts`), gom theo thư mục làm việc (repo), mới nhất trước, tối đa 200 phiên. Lọc theo client hoặc gõ tên phiên/thư mục.
+
+| Client | Kho đọc | Lấy thư mục từ |
+|---|---|---|
+| Claude Code | `~/.claude/projects/<cwd-mã-hoá>/<id>.jsonl` | trường `cwd`, `gitBranch` trên từng dòng |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl` | `session_meta.payload.cwd` |
+| Cursor CLI | `~/.cursor/chats/<md5(cwd)>/<id>/meta.json` + `store.db` | `meta.json.cwd` |
+
+`store.db` của Cursor là SQLite: tin nhắn là blob JSON `{role, content}`, thứ tự lấy từ blob gốc (`meta.latestRootBlobId`, protobuf, trường 1 = id 32 byte). App đọc bằng `main/sqliteLite.ts` (chỉ đọc, không đọc file WAL), vì Node trong Electron 33 chưa có `node:sqlite`. Gemini CLI và khung chat Cursor IDE chưa hỗ trợ. Định dạng là nội bộ của từng CLI, dòng hỏng bị bỏ qua.
+
+Chọn một phiên thì có hai việc:
+
+- **Đưa vào ngữ cảnh chat**: hỏi xác nhận, chép toàn bộ phiên thành Markdown ở `<thư mục làm việc>/phien-cli/<client>-<tên>-<id8>.md` (kết quả tool cắt còn 1500 ký tự, cả file tối đa 8 MB), rồi gửi như **Đính kèm** với câu giới thiệu. Câu đó không @ ai (dấu @ trong tên phiên bị bỏ) nên không gọi agent ngay; agent hai phía thấy file ở các lượt sau.
+- **Nhắn tiếp phiên này**: mở khung nhắn tiếp ngay dưới phiên, **chạy riêng**: không đăng gì vào đoạn chat, không gửi máy kia (muốn cho máy kia biết thì dùng **Đưa vào ngữ cảnh chat**).
+  - Trên cùng là vài lượt hỏi/đáp gần nhất của phiên (`recentCliHistory`, bỏ tool), dưới là các lượt gửi từ app, rồi ô nhập (Enter gửi, Shift+Enter xuống dòng).
+  - Gửi gọi `runCliHistory(runId, ref, text)`: chạy đúng CLI của phiên (không theo cài đặt) với cờ nối lại (`--resume`, `codex exec resume`, `--resume=`) trong thư mục của phiên. Prompt là **nguyên văn** câu đã gõ (`rawPrompt`), không bọc khung của app, nên mở phiên trong client thấy đúng câu đó nối sau các tin cũ. Đã thử với Claude Code: `-p --resume` giữ nguyên session ID và ghi tiếp vào cùng file `.jsonl`.
+  - Chữ về qua sự kiện `cli-history-run` (toàn bộ chữ đã có, khoảng 80 ms một lần); trong lúc chạy nút Gửi thành **Dừng** (`stopCliHistory`). Lượt vẫn chạy khi đóng popover; mở lại thấy tiếp.
+  - Chủ máy tự gõ nên không áp quyền máy khác, nhưng với Claude, lệnh rủi ro mức 3–4 vẫn qua cổng duyệt (thẻ hiện ở `#gate-dock`).
+  - **Cảnh báo tách nhánh**: nếu file phiên được ghi trong 5 phút gần đây mà không phải do app, khung hiện *Phiên này có vẻ đang mở ở nơi khác…*. Lý do: client đang mở giữ hội thoại trong bộ nhớ; tin của nó nối vào tin cuối nó biết (trường `parentUuid` của Claude), nên lượt app ghi thành nhánh phụ và bị ẩn khi mở lại.
+  - **Mở trong terminal** (`openCliTerminal`): mở cửa sổ terminal ở thư mục của phiên và chạy sẵn `claude --resume <id>` / `codex resume <id>` / `agent --resume=<id>` (lệnh lấy theo cài đặt đường dẫn CLI). Windows: `cmd /c start "" /D "<thư mục>" cmd.exe /k <lệnh>`; macOS: Terminal qua `osascript`; Linux: `x-terminal-emulator`.
+  - Client xếp phiên theo thư mục: phải mở client đúng thư mục của phiên mới thấy phiên đó.
+
 ## Lệnh HTTP
 
 Sau khi ghép, khối dưới khung chat có lệnh `curl` gọi thẳng agent máy kia. **Chép lệnh** đưa nguyên khối vào clipboard.

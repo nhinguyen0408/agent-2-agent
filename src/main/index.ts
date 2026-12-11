@@ -2,7 +2,7 @@ import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, Notification, screen, shell, type OpenDialogOptions } from "electron";
 import { BRIEF_EXTEND } from "../shared/brief";
 import { mergeCodingStep, type CodingLive, type CodingViewSnap } from "../shared/codingLive";
-import { IPC, type ChatNotice, type FileRef, type Settings } from "../shared/types";
+import { IPC, type ChatNotice, type CliHistoryRef, type FileRef, type Settings } from "../shared/types";
 import { fileRef } from "../shared/preview";
 import { insideDir, listWorkFiles } from "./files";
 import { AppCore } from "./core";
@@ -254,6 +254,10 @@ if (!gotLock) {
     core = new AppCore(profile, sessionAutoAccept);
     core.onChange = broadcast;
     core.onNotice = showNotice;
+    core.onCliRun = (event) => {
+      const win = mainWindow;
+      if (win && !win.isDestroyed()) win.webContents.send(IPC.cliHistoryRun, event);
+    };
     core.onCodingLive = (event) => {
       const win = mainWindow;
       if (win && !win.isDestroyed()) win.webContents.send(IPC.codingLive, event);
@@ -508,6 +512,24 @@ if (!gotLock) {
         if (!core) return;
         const error = await shell.openPath(core.stickerDir());
         if (error) throw new Error(`Không mở được thư mục sticker: ${error}`);
+      });
+      expose(IPC.listCliHistory, () => core?.listCliHistory() ?? []);
+      expose(IPC.shareCliHistory, (_event, peerId: string, ref: CliHistoryRef) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.shareCliHistory(String(peerId ?? ""), ref);
+      });
+      expose(IPC.recentCliHistory, (_event, ref: CliHistoryRef) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.recentCliHistory(ref);
+      });
+      expose(IPC.runCliHistory, (_event, runId: string, ref: CliHistoryRef, text: string) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.runCliHistory(String(runId ?? ""), ref, String(text ?? ""));
+      });
+      expose(IPC.stopCliHistory, (_event, runId: string) => core?.stopCliHistory(String(runId ?? "")));
+      expose(IPC.openCliTerminal, (_event, ref: CliHistoryRef) => {
+        if (!core) throw new Error("App chưa sẵn sàng");
+        return core.openCliTerminal(ref);
       });
       expose(IPC.listWorkFiles, async (_event, dir: string, root?: string) => {
         if (typeof dir !== "string" || !dir.trim()) return { found: false, files: [] };

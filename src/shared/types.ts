@@ -92,7 +92,50 @@ export const IPC = {
   sendSticker: "lan:send-sticker",
   listStickers: "lan:list-stickers",
   openStickerDir: "lan:open-sticker-dir",
+  listCliHistory: "lan:list-cli-history",
+  shareCliHistory: "lan:share-cli-history",
+  recentCliHistory: "lan:recent-cli-history",
+  runCliHistory: "lan:run-cli-history",
+  stopCliHistory: "lan:stop-cli-history",
+  openCliTerminal: "lan:open-cli-terminal",
+  cliHistoryRun: "lan:cli-history-run",
 } as const;
+
+/** Client có kho phiên chat local mà app đọc được. */
+export type CliHistoryKind = "claude" | "codex" | "cursor";
+
+/** Một phiên chat có sẵn trên máy này, đọc từ kho của CLI (~/.claude, ~/.codex, ~/.cursor). */
+export type CliHistorySession = {
+  kind: CliHistoryKind;
+  id: string;
+  /** Thư mục làm việc (repo) của phiên. */
+  cwd: string;
+  branch: string;
+  title: string;
+  startedAt: number;
+  updatedAt: number;
+  bytes: number;
+};
+
+export type CliHistoryRef = { kind: CliHistoryKind; id: string };
+
+export type CliHistoryTurn = { role: "user" | "assistant"; text: string; at: number };
+
+/** Phiên và vài lượt hỏi/đáp gần nhất của nó (không gồm tool). */
+export type CliHistoryRecent = { session: CliHistorySession; turns: CliHistoryTurn[] };
+
+/** Tiến độ một lượt nhắn tiếp phiên CLI chạy riêng (không qua chat): `text` là toàn bộ chữ đã có. */
+export type CliHistoryRunEvent = { runId: string; text: string; done: boolean; error?: string };
+
+export function cliHistoryProvider(kind: CliHistoryKind): ProviderId {
+  if (kind === "claude") return "claude-cli";
+  if (kind === "codex") return "codex-cli";
+  return "cursor-cli";
+}
+
+export function isCliHistoryKind(value: unknown): value is CliHistoryKind {
+  return value === "claude" || value === "codex" || value === "cursor";
+}
 
 export type ActivityPatch = {
   typing?: boolean;
@@ -513,6 +556,21 @@ export type LanApi = {
   sendSticker: (peerId: string, pack: string, id: string) => Promise<void>;
   listStickers: () => Promise<StickerPack[]>;
   openStickerDir: () => Promise<void>;
+  /** Phiên chat local của Claude Code, Codex, Cursor CLI trên máy này, mới nhất trước. */
+  listCliHistory: () => Promise<CliHistorySession[]>;
+  /** Chép toàn bộ phiên thành file Markdown rồi đính kèm vào chat để cả hai phía (và agent) cùng đọc. */
+  shareCliHistory: (peerId: string, ref: CliHistoryRef) => Promise<void>;
+  /** Vài lượt gần nhất của phiên, kèm thông tin phiên đọc lại từ đĩa (thời điểm ghi mới nhất). */
+  recentCliHistory: (ref: CliHistoryRef) => Promise<CliHistoryRecent>;
+  /**
+   * Nhắn tiếp phiên CLI, chạy riêng: không đăng vào chat, không gửi máy kia. CLI nối lại đúng phiên (--resume)
+   * trong thư mục của phiên với nguyên văn `text`. Chữ trả về qua onCliHistoryRun; promise xong khi lượt kết thúc.
+   */
+  runCliHistory: (runId: string, ref: CliHistoryRef, text: string) => Promise<void>;
+  stopCliHistory: (runId: string) => Promise<void>;
+  /** Mở terminal ở thư mục của phiên và chạy sẵn lệnh resume của client đó. */
+  openCliTerminal: (ref: CliHistoryRef) => Promise<void>;
+  onCliHistoryRun: (listener: (event: CliHistoryRunEvent) => void) => () => void;
   onState: (listener: (state: AppState) => void) => () => void;
   onNotice: (listener: (notice: ChatNotice) => void) => () => void;
   onPreviewFile: (listener: (file: FileRef) => void) => () => void;

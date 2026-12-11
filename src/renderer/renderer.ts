@@ -1,8 +1,8 @@
 import { BRIEF_FILE_MAX, BRIEF_TURN_MAX, CODING_TURN_DEFAULT, CODING_TURN_MAX, TOPIC_QUEUE_MAX, phaseLabel, phaseNumber, phaseParallel, resultText, type BriefFile, type ProjectBrief, type QueuedTopic } from "../shared/brief";
 import { mergeCodingStep, type CodingLive, type CodingStep, type CodingViewSnap } from "../shared/codingLive";
 import { CODING_ROLES, GROUP_BRIEF_MAX, GROUP_MAX, codingRoleLabel, groupBriefAllowed, groupKey, mentionRanges, parseGroupKey, rewriteMentionLabels, type GroupMember, type GroupRoom, type MentionRef } from "../shared/group";
-import type { AppState, ChatLine, GateAsk, GateVerdict, ChatNotice, ChatReplyRef, CliId, CliJob, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
-import { REPLY_WAIT_MS, SESSION_INTRO_CAP, cliClientLabel, providerLabel } from "../shared/types";
+import type { AppState, ChatLine, GateAsk, GateVerdict, ChatNotice, ChatReplyRef, CliHistoryKind, CliHistoryRecent, CliHistoryRef, CliHistoryRunEvent, CliHistorySession, CliHistoryTurn, CliId, CliJob, CliReport, CliToolState, FileRef, PeerActivity, PeerView, Settings, TodoStatus, TodoTask, WorkFile } from "../shared/types";
+import { REPLY_WAIT_MS, SESSION_INTRO_CAP, cliClientLabel, cliHistoryProvider, providerLabel } from "../shared/types";
 import { fileRef, type PreviewKind } from "../shared/preview";
 import { ACCESS_LEVELS, ACCESS_ROLES, defaultAccess } from "../shared/access";
 import { previewSrc, renderMarkdownHtml, renderPreview } from "./previewView";
@@ -67,6 +67,13 @@ declare global {
       sendSticker: (peerId: string, pack: string, id: string) => Promise<void>;
       listStickers: () => Promise<StickerPack[]>;
       openStickerDir: () => Promise<void>;
+      listCliHistory: () => Promise<CliHistorySession[]>;
+      shareCliHistory: (peerId: string, ref: CliHistoryRef) => Promise<void>;
+      recentCliHistory: (ref: CliHistoryRef) => Promise<CliHistoryRecent>;
+      runCliHistory: (runId: string, ref: CliHistoryRef, text: string) => Promise<void>;
+      stopCliHistory: (runId: string) => Promise<void>;
+      openCliTerminal: (ref: CliHistoryRef) => Promise<void>;
+      onCliHistoryRun: (listener: (event: CliHistoryRunEvent) => void) => () => void;
       stop: (peerId: string) => Promise<void>;
       gateAnswer: (askId: string, verdict: GateVerdict) => Promise<void>;
       gateNote: (sessionId: string, text: string) => Promise<void>;
@@ -387,6 +394,19 @@ function boot(host: HTMLElement): void {
               </label>
               <div id="summarize-list" class="pick-list"></div>
             </div>
+            <div id="cli-history-pop" class="session-tools cli-history" hidden>
+              <p class="session-label">Phiên chat trên máy này (Claude Code, Codex, Cursor CLI). Chọn một phiên để đưa vào chat hoặc nhắn tiếp.</p>
+              <label class="session-search">
+                <input id="cli-history-query" type="search" placeholder="Tìm theo tên phiên hoặc thư mục" aria-label="Tìm phiên chat local" />
+              </label>
+              <div id="cli-history-kinds" class="cli-kinds">
+                <button type="button" data-kind="" class="on">Tất cả</button>
+                <button type="button" data-kind="claude">Claude</button>
+                <button type="button" data-kind="codex">Codex</button>
+                <button type="button" data-kind="cursor">Cursor</button>
+              </div>
+              <div id="cli-history-list" class="pick-list"></div>
+            </div>
             <div id="attach-chip" class="attach-chip" hidden>
               ${icon("paperclip")}
               <span id="attach-name"></span>
@@ -405,6 +425,7 @@ function boot(host: HTMLElement): void {
               ${iconButton("open-preview", "eye", "Mở cửa sổ xem file")}
               ${iconButton("copy-session", "copy", "Chép session ID")}
               ${iconButton("summarize", "layers", "Tóm tắt phiên này hoặc chọn phiên khác")}
+              ${iconButton("cli-history", "history", "Phiên chat local: đưa vào chat hoặc nhắn tiếp")}
               ${iconButton("end-cli", "fresh", "Kết thúc phiên agent để câu sau mở phiên mới")}
               <span class="spacer"></span>
               ${iconButton("stop", "stop", "Dừng agent đang trả lời")}
@@ -1321,6 +1342,401 @@ function boot(host: HTMLElement): void {
     })();
   });
 
+  // ---- Phiên chat local của CLI (Claude Code, Codex, Cursor) ----
+  let cliSessions: CliHistorySession[] = [];
+  let cliLoading = false;
+  let cliKind: CliHistoryKind | "" = "";
+  let cliPicked = "";
+  /** Phiên đang mở khung nhắn tiếp trong popover. */
+  let cliComposing = "";
+  const cliKey = (item: CliHistoryRef) => `${item.kind}:${item.id}`;
+  /** Ghi mới hơn mốc này mà không phải do app → phiên có vẻ đang mở ở client khác. */
+  const CLI_BUSY_MS = 5 * 60_000;
+  type CliLiveTurn = { role: "user" | "assistant"; text: string; pending?: boolean; error?: string };
+  /** Khung nhắn tiếp của từng phiên: vài tin gần nhất đọc từ đĩa + các lượt gửi từ app. Giữ khi đóng popover. */
+  type CliThread = {
+    recent: CliHistoryTurn[] | null;
+    loading: boolean;
+    updatedAt: number;
+    live: CliLiveTurn[];
+    runId: string;
+    /** Lúc lượt của app ghi xong vào phiên (để không tự cảnh báo chính mình). */
+    ownWriteAt: number;
+    draft: string;
+  };
+  const cliThreads = new Map<string, CliThread>();
+  const cliRunKeys = new Map<string, string>();
+
+  function cliThread(key: string): CliThread {
+    let thread = cliThreads.get(key);
+    if (!thread) {
+      thread = { recent: null, loading: false, updatedAt: 0, live: [], runId: "", ownWriteAt: 0, draft: "" };
+      cliThreads.set(key, thread);
+    }
+    return thread;
+  }
+
+  async function loadCliRecent(item: CliHistorySession): Promise<void> {
+    const thread = cliThread(cliKey(item));
+    if (thread.loading) return;
+    thread.loading = true;
+    try {
+      const recent = await window.lan.recentCliHistory({ kind: item.kind, id: item.id });
+      thread.recent = recent.turns;
+      thread.updatedAt = recent.session.updatedAt;
+    } catch (err) {
+      thread.recent = [];
+      flash(messageOf(err));
+    } finally {
+      thread.loading = false;
+      fillCliHistory();
+    }
+  }
+
+  function cliLabel(item: CliHistorySession): string {
+    return item.title || `Phiên ${item.id.slice(0, 8)}`;
+  }
+
+  async function loadCliHistory(): Promise<void> {
+    cliLoading = true;
+    fillCliHistory();
+    try {
+      cliSessions = await window.lan.listCliHistory();
+    } catch (err) {
+      flash(messageOf(err));
+    } finally {
+      cliLoading = false;
+      fillCliHistory();
+    }
+  }
+
+  function fillCliHistory(): void {
+    const pop = must<HTMLElement>("#cli-history-pop");
+    if (pop.hidden) return;
+    // Danh sách vẽ lại (vd lúc đọc xong) không được cướp ô nhập đang gõ.
+    const typing = document.activeElement?.id === "cli-resume-text";
+    for (const chip of Array.from(must<HTMLElement>("#cli-history-kinds").children)) {
+      if (chip instanceof HTMLElement) chip.classList.toggle("on", (chip.dataset.kind || "") === cliKind);
+    }
+    const list = must<HTMLElement>("#cli-history-list");
+    list.replaceChildren();
+    const query = must<HTMLInputElement>("#cli-history-query").value.trim().toLowerCase();
+    const shown = cliSessions.filter((item) => {
+      if (cliKind && item.kind !== cliKind) return false;
+      if (!query) return true;
+      return `${item.title} ${item.cwd} ${item.branch} ${item.id}`.toLowerCase().includes(query);
+    });
+    if (!shown.length) {
+      const empty = document.createElement("p");
+      empty.className = "session-empty";
+      empty.textContent = cliLoading ? "Đang đọc phiên trên máy…" : query || cliKind ? "Không thấy phiên khớp." : "Chưa thấy phiên Claude Code, Codex hay Cursor CLI nào trên máy này.";
+      list.append(empty);
+      placeCliHistory();
+      return;
+    }
+    // Gom theo thư mục làm việc (repo); thư mục có phiên mới nhất lên trước.
+    const buckets = new Map<string, CliHistorySession[]>();
+    for (const item of shown) {
+      const key = item.cwd.replace(/[\\/]+$/, "").toLowerCase();
+      const bucket = buckets.get(key) ?? [];
+      bucket.push(item);
+      buckets.set(key, bucket);
+    }
+    for (const bucket of buckets.values()) {
+      const section = document.createElement("section");
+      section.className = "summary-person";
+      const heading = document.createElement("h3");
+      const cwd = bucket[0].cwd;
+      heading.textContent = cwd;
+      heading.title = cwd;
+      section.append(heading);
+      for (const item of bucket) {
+        const key = cliKey(item);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `cli-item${key === cliPicked ? " picked" : ""}`;
+        const title = document.createElement("span");
+        title.className = "cli-title";
+        title.textContent = cliLabel(item);
+        const meta = document.createElement("span");
+        meta.className = "cli-meta";
+        const client = cliClientLabel(cliHistoryProvider(item.kind));
+        meta.textContent = [client, new Date(item.updatedAt).toLocaleString("vi-VN"), item.branch ? `nhánh ${item.branch}` : ""].filter(Boolean).join(" · ");
+        button.title = `${cliLabel(item)}\n${client} · ID ${item.id}`;
+        button.append(title, meta);
+        button.addEventListener("click", () => {
+          cliPicked = cliPicked === key ? "" : key;
+          if (cliComposing !== cliPicked) cliComposing = "";
+          fillCliHistory();
+        });
+        section.append(button);
+        if (key === cliPicked) {
+          section.append(cliActions(item));
+          if (cliComposing === key) section.append(cliComposer(item));
+        }
+      }
+      list.append(section);
+    }
+    placeCliHistory();
+    const thread = document.querySelector<HTMLElement>("#cli-history-list .cli-thread");
+    if (thread) thread.scrollTop = thread.scrollHeight;
+    const area = typing ? document.querySelector<HTMLTextAreaElement>("#cli-resume-text") : null;
+    if (area) {
+      area.focus();
+      area.setSelectionRange(area.value.length, area.value.length);
+    }
+  }
+
+  function cliActions(item: CliHistorySession): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "cli-actions";
+    const share = document.createElement("button");
+    share.type = "button";
+    share.textContent = "Đưa vào ngữ cảnh chat";
+    share.title = "Chép toàn bộ phiên thành file Markdown, gửi vào chat để agent hai phía cùng đọc";
+    share.addEventListener("click", () => {
+      const peerId = active;
+      if (!peerId) return;
+      void (async () => {
+        const ok = await askConfirm(
+          `Gửi toàn bộ phiên "${cliLabel(item)}" sang chat? File Markdown chứa mọi tin nhắn và kết quả tool của phiên, máy kia sẽ nhận được.`,
+          "Chia sẻ",
+        );
+        if (!ok) return;
+        must<HTMLElement>("#cli-history-pop").hidden = true;
+        await guard(async () => {
+          await window.lan.shareCliHistory(peerId, { kind: item.kind, id: item.id });
+          flash("Đã đưa phiên vào chat");
+        });
+      })();
+    });
+    const resume = document.createElement("button");
+    resume.type = "button";
+    resume.className = "primary";
+    resume.textContent = "Nhắn tiếp phiên này";
+    resume.title = `Mở khung nhắn tiếp: chạy ${cliClientLabel(cliHistoryProvider(item.kind))} nối lại đúng phiên này trong ${item.cwd}, không gửi vào chat`;
+    resume.addEventListener("click", () => {
+      const key = cliKey(item);
+      cliComposing = cliComposing === key ? "" : key;
+      if (cliComposing) {
+        const thread = cliThread(key);
+        if (!thread.runId) void loadCliRecent(item);
+      }
+      fillCliHistory();
+      document.querySelector<HTMLTextAreaElement>("#cli-resume-text")?.focus();
+    });
+    row.append(share, resume);
+    return row;
+  }
+
+  function cliTurnNode(role: "user" | "assistant", text: string, extra = ""): HTMLElement {
+    const node = document.createElement("div");
+    node.className = `cli-turn ${role}${extra ? ` ${extra}` : ""}`;
+    const who = document.createElement("span");
+    who.className = "cli-who";
+    who.textContent = role === "user" ? "Bạn" : "Agent";
+    const body = document.createElement("div");
+    body.className = "cli-text";
+    if (role === "assistant" && !extra.includes("pending")) {
+      body.classList.add("markdown");
+      body.innerHTML = renderMarkdownHtml(text);
+    } else {
+      body.textContent = text;
+    }
+    node.append(who, body);
+    return node;
+  }
+
+  /**
+   * Khung nhắn tiếp dưới phiên đã chọn, chạy riêng (không vào chat, không gửi máy kia):
+   * vài tin gần nhất của phiên, các lượt gửi từ app, ô nhập, Gửi/Dừng và Mở trong terminal.
+   */
+  function cliComposer(item: CliHistorySession): HTMLElement {
+    const key = cliKey(item);
+    const thread = cliThread(key);
+    const ref: CliHistoryRef = { kind: item.kind, id: item.id };
+    const box = document.createElement("div");
+    box.className = "cli-compose";
+    const client = cliClientLabel(cliHistoryProvider(item.kind));
+    const lastWrite = Math.max(item.updatedAt, thread.updatedAt);
+    const busyElsewhere = Date.now() - lastWrite < CLI_BUSY_MS && lastWrite > thread.ownWriteAt + 3000;
+    if (busyElsewhere) {
+      const warn = document.createElement("p");
+      warn.className = "cli-warn";
+      warn.textContent = `Phiên này có vẻ đang mở ở nơi khác (vừa ghi lúc ${new Date(lastWrite).toLocaleTimeString("vi-VN")}), nhắn tiếp sẽ tách nhánh: client đang mở sẽ không thấy tin mới. Nên đóng phiên ở client đó trước, hoặc bấm Mở trong terminal.`;
+      box.append(warn);
+    }
+    const log = document.createElement("div");
+    log.className = "cli-thread";
+    if (thread.recent === null || thread.loading) {
+      const wait = document.createElement("p");
+      wait.className = "session-empty";
+      wait.textContent = "Đang đọc tin gần nhất của phiên…";
+      log.append(wait);
+    } else if (!thread.recent.length && !thread.live.length) {
+      const none = document.createElement("p");
+      none.className = "session-empty";
+      none.textContent = "Phiên chưa có tin đọc được.";
+      log.append(none);
+    }
+    for (const turn of thread.recent ?? []) log.append(cliTurnNode(turn.role, turn.text, "old"));
+    if (thread.live.length) {
+      const mark = document.createElement("p");
+      mark.className = "cli-mark";
+      mark.textContent = "Nhắn từ app";
+      log.append(mark);
+    }
+    thread.live.forEach((turn) => {
+      const extra = turn.pending ? "pending" : turn.error ? "failed" : "";
+      const node = cliTurnNode(turn.role, turn.pending && !turn.text ? "Đang chạy…" : turn.text, extra);
+      if (turn.pending) node.querySelector(".cli-text")?.setAttribute("id", "cli-live-text");
+      if (turn.error) {
+        const err = document.createElement("p");
+        err.className = "cli-error";
+        err.textContent = turn.error;
+        node.append(err);
+      }
+      log.append(node);
+    });
+    const area = document.createElement("textarea");
+    area.id = "cli-resume-text";
+    area.rows = 2;
+    area.maxLength = 7900;
+    area.value = thread.draft;
+    area.disabled = Boolean(thread.runId);
+    area.placeholder = thread.runId ? "Đang chạy… bấm Dừng để ngắt" : `Nhắn tiếp phiên ${client}… (Enter gửi, Shift+Enter xuống dòng)`;
+    area.setAttribute("aria-label", `Nhắn tiếp phiên ${client}`);
+    const hint = document.createElement("p");
+    hint.className = "session-label";
+    hint.textContent = `Chạy riêng trên máy này, không gửi vào chat. Tin ghi vào đúng phiên này; mở ${client} ở ${item.cwd} vẫn thấy cả tin cũ lẫn tin mới.`;
+    const terminal = document.createElement("button");
+    terminal.type = "button";
+    terminal.textContent = "Mở trong terminal";
+    terminal.title = `Mở terminal ở ${item.cwd} và chạy sẵn lệnh resume phiên này`;
+    terminal.addEventListener("click", () => {
+      void guard(async () => {
+        await window.lan.openCliTerminal(ref);
+        flash("Đã mở terminal");
+      });
+    });
+    const send = document.createElement("button");
+    send.type = "button";
+    send.className = "primary";
+    send.textContent = thread.runId ? "Dừng" : "Gửi vào phiên";
+    const submit = () => {
+      if (thread.runId) {
+        void guard(() => window.lan.stopCliHistory(thread.runId));
+        return;
+      }
+      const text = area.value.trim();
+      if (!text) {
+        area.focus();
+        return;
+      }
+      const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      thread.draft = "";
+      thread.runId = runId;
+      thread.live.push({ role: "user", text }, { role: "assistant", text: "", pending: true });
+      cliRunKeys.set(runId, key);
+      fillCliHistory();
+      window.lan.runCliHistory(runId, ref, text).catch((err: unknown) => {
+        // Lỗi trước khi CLI chạy (phiên mất, thư mục mất…): không có sự kiện nào về, tự đóng lượt.
+        if (thread.runId !== runId) return;
+        finishCliRun({ runId, text: "", done: true, error: messageOf(err) });
+      });
+    };
+    area.addEventListener("input", () => {
+      thread.draft = area.value;
+    });
+    area.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        submit();
+      }
+      if (event.key === "Escape") {
+        cliComposing = "";
+        fillCliHistory();
+      }
+    });
+    send.addEventListener("click", submit);
+    const row = document.createElement("div");
+    row.className = "cli-actions";
+    row.append(terminal, send);
+    box.append(log, area, row, hint);
+    return box;
+  }
+
+  function finishCliRun(event: CliHistoryRunEvent): void {
+    const key = cliRunKeys.get(event.runId);
+    if (!key) return;
+    const thread = cliThread(key);
+    const turn = [...thread.live].reverse().find((item) => item.role === "assistant" && item.pending);
+    if (turn) {
+      turn.text = event.text;
+      if (event.done) {
+        turn.pending = false;
+        if (event.error) turn.error = event.error;
+      }
+    }
+    if (event.done) {
+      cliRunKeys.delete(event.runId);
+      if (thread.runId === event.runId) thread.runId = "";
+      thread.ownWriteAt = Date.now();
+      thread.updatedAt = thread.ownWriteAt;
+    }
+    if (must<HTMLElement>("#cli-history-pop").hidden || cliComposing !== key) return;
+    const live = document.querySelector<HTMLElement>("#cli-live-text");
+    if (!event.done && live) {
+      // Đang chạy: chỉ cập nhật chữ tại chỗ, không vẽ lại cả danh sách (giữ cuộn và ô nhập).
+      live.textContent = event.text || "Đang chạy…";
+      const log = live.closest<HTMLElement>(".cli-thread");
+      if (log) log.scrollTop = log.scrollHeight;
+      return;
+    }
+    fillCliHistory();
+    if (event.done) document.querySelector<HTMLTextAreaElement>("#cli-resume-text")?.focus();
+  }
+
+  window.lan.onCliHistoryRun((event) => finishCliRun(event));
+
+  function placeCliHistory(): void {
+    const pop = must<HTMLElement>("#cli-history-pop");
+    if (pop.hidden) return;
+    const box = must<HTMLElement>("#composer").getBoundingClientRect();
+    const anchor = must<HTMLButtonElement>("#cli-history").getBoundingClientRect();
+    const width = Math.min(440, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(anchor.left, window.innerWidth - width - 8));
+    const limit = Math.min(440, Math.max(160, box.top - 16));
+    pop.style.width = `${width}px`;
+    pop.style.maxHeight = `${limit}px`;
+    pop.style.left = `${left}px`;
+    const used = Math.min(pop.scrollHeight, limit);
+    pop.style.top = `${Math.max(8, box.top - 8 - used)}px`;
+  }
+
+  must<HTMLButtonElement>("#cli-history").addEventListener("click", () => {
+    const pop = must<HTMLElement>("#cli-history-pop");
+    pop.hidden = !pop.hidden;
+    must<HTMLElement>("#session-tools-pop").hidden = true;
+    if (pop.hidden) return;
+    // Giữ phiên đang mở khung nhắn tiếp: lượt có thể vẫn đang chạy khi popover đóng.
+    fillCliHistory();
+    void loadCliHistory();
+    must<HTMLInputElement>("#cli-history-query").focus();
+  });
+  must<HTMLInputElement>("#cli-history-query").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") event.preventDefault();
+    if (event.key === "Escape") must<HTMLElement>("#cli-history-pop").hidden = true;
+  });
+  must<HTMLInputElement>("#cli-history-query").addEventListener("input", () => fillCliHistory());
+  must<HTMLElement>("#cli-history-kinds").addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-kind]") : null;
+    if (!target) return;
+    const kind = target.dataset.kind || "";
+    cliKind = kind === "claude" || kind === "codex" || kind === "cursor" ? kind : "";
+    fillCliHistory();
+  });
+
   window.lan.onState((next) => paint(next));
   window.lan.onCodingLive((event) => {
     if (!event.sessionId) return;
@@ -1987,6 +2403,11 @@ function boot(host: HTMLElement): void {
       : "Chốt mốc hội thoại. Câu sau không kèm nội dung phía trên.";
     end.setAttribute("aria-label", end.dataset.tip);
     if (!sessionId || busy) must<HTMLElement>("#session-tools-pop").hidden = true;
+    const history = must<HTMLButtonElement>("#cli-history");
+    // Nhắn tiếp phiên CLI chạy riêng, không phụ thuộc agent của đoạn chat đang trả lời.
+    history.disabled = !active;
+    history.setAttribute("aria-expanded", must<HTMLElement>("#cli-history-pop").hidden ? "false" : "true");
+    if (history.disabled) must<HTMLElement>("#cli-history-pop").hidden = true;
   }
 
   function paintChat(next: AppState): void {
@@ -2943,6 +3364,7 @@ function boot(host: HTMLElement): void {
     clearReply();
     must<HTMLElement>("#mention-pop").hidden = true;
     must<HTMLElement>("#session-tools-pop").hidden = true;
+    must<HTMLElement>("#cli-history-pop").hidden = true;
     noteTyping(false);
     await guard(() => window.lan.send(peerId, text, file || undefined, replyId));
   }
@@ -3582,11 +4004,22 @@ function boot(host: HTMLElement): void {
     const target = event.target;
     if (target instanceof Element && target.closest(".history-menu")) return;
     closeHistoryMenus();
+    // Hộp xác nhận chia sẻ nằm ngoài popover: click trong đó không được đóng popover giữa chừng.
+    // Dùng composedPath: bấm một phiên làm danh sách vẽ lại, phần tử vừa bấm đã rời DOM nên closest() không còn thấy popover.
+    const route = event.composedPath();
+    const keepCli = ["#cli-history-pop", "#cli-history", "#ask-pop"].some((selector) => {
+      const node = document.querySelector(selector);
+      return Boolean(node && route.includes(node));
+    });
+    if (!keepCli) must<HTMLElement>("#cli-history-pop").hidden = true;
     if (target instanceof Element && (target.closest("#session-tools-pop") || target.closest("#summarize"))) return;
     must<HTMLElement>("#session-tools-pop").hidden = true;
     if (target instanceof Element && target.closest("#draft")) draft.focus();
   });
-  window.addEventListener("resize", () => placeSessionTools());
+  window.addEventListener("resize", () => {
+    placeSessionTools();
+    placeCliHistory();
+  });
   must<HTMLElement>("#history-list").addEventListener("scroll", () => closeHistoryMenus());
 
   function selectedCaption(next: AppState): { title: string; meta: string } {
@@ -4907,6 +5340,7 @@ function iconSprite(): string {
     item("more", `<circle cx="6" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.15" fill="currentColor" stroke="none"/>`),
     item("reply", `<path fill="currentColor" stroke="none" d="M5.6 16.8h3.4L11.2 11V6.6H5.6V11h3.3zm8.2 0h3.4L19.4 11V6.6h-5.6V11h3.3z"/>`),
     item("smile", `<circle cx="12" cy="12" r="8"/><path d="M8.8 14.2c.8 1 1.9 1.6 3.2 1.6s2.4-.6 3.2-1.6"/><circle cx="9.3" cy="10" r=".9" fill="currentColor" stroke="none"/><circle cx="14.7" cy="10" r=".9" fill="currentColor" stroke="none"/>`),
+    item("history", `<path d="M4.6 12a7.4 7.4 0 1 0 2.2-5.2"/><path d="M4.4 4.6v3.6H8"/><path d="M12 8.2V12l2.6 1.6"/>`),
     item("todo", `<rect x="5" y="4.5" width="14" height="15" rx="2"/><path d="M8 9h8M8 12.5h8M8 16h5"/><path d="M8.2 9.1l1.2 1.2 2.2-2.4"/>`),
   ].join("")}</svg>`;
 }

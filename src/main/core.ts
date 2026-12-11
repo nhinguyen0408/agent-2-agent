@@ -74,6 +74,10 @@ import type {
   ChatLine,
   ChatReplyRef,
   ChatSession,
+  CliHistoryRecent,
+  CliHistoryRef,
+  CliHistoryRunEvent,
+  CliHistorySession,
   CliId,
   CliReport,
   DiscussFile,
@@ -109,8 +113,11 @@ import {
   REPLY_QUEUE_MAX,
   cleanSessionIntro,
   cliClientLabel,
+  cliHistoryProvider,
+  isCliHistoryKind,
   providerLabel,
 } from "../shared/types";
+import { cliResumeCommand, exportCliHistory, listCliHistory, locateCliHistory, openTerminal, recentCliHistory } from "./cliHistory";
 import { AccessDenied, deniedRoles, latestRequest } from "../shared/access";
 import { AgentHost, CliResumeUnsupported, CliSessionLost, GATE_NOTE_MARK, type ModelTurn, type ReplyInput } from "./agents";
 import { CodingWatch, type CodingTrace } from "./codingTerm";
@@ -181,6 +188,16 @@ function gateDetail(input: Record<string, unknown>): string {
   } catch {
     return "";
   }
+}
+
+/** Thư mục con (trong thư mục làm việc) chứa bản chép phiên CLI đem chia sẻ vào chat. */
+const CLI_SHARE_DIR = "phien-cli";
+
+function cleanCliRef(ref: CliHistoryRef): CliHistoryRef {
+  const kind = ref?.kind;
+  const id = String(ref?.id ?? "").trim();
+  if (!isCliHistoryKind(kind) || !/^[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error("Phiên CLI không hợp lệ.");
+  return { kind, id };
 }
 
 const MAX_LINES = 200;
@@ -264,6 +281,9 @@ export class AppCore {
   private readonly replyDepth = new Map<string, number>();
   /** Chống enqueue trùng theo peerKey|callerLineId. */
   private readonly replyAskAt = new Map<string, number>();
+  /** runId → lượt nhắn tiếp phiên CLI đang chạy riêng (runCliHistory). */
+  private readonly cliRuns = new Map<string, AbortController>();
+  onCliRun: (event: CliHistoryRunEvent) => void = () => {};
   private readonly unread = new Set<string>();
   private readonly noticeAt = new Map<string, number>();
   private watchPeer = "";
@@ -704,6 +724,129 @@ export class AppCore {
     } catch (err) {
       this.system(peerId, this.recordError(`gọi agent của ${this.who(peerId)} qua HTTP`, err, "Không gửi được."));
     }
+  }
+
+  /** Phiên chat local của Claude Code, Codex, Cursor CLI trên máy này. */
+  listCliHistory(): Promise<CliHistorySession[]> {
+    return listCliHistory();
+  }
+
+  /**
+   * Chép toàn bộ một phiên CLI thành Markdown trong `<thư mục làm việc>/phien-cli/`, rồi gửi như file đính kèm.
+   * Tin không @ ai nên không gọi agent nào ngay; agent hai phía đọc file đó như ngữ cảnh ở các lượt sau.
+   */
+  async shareCliHistory(peerKey: string, ref: CliHistoryRef): Promise<void> {
+    const wanted = cleanCliRef(ref);
+    const workDir = this.store.settings.workDir.trim();
+    if (!workDir) throw new Error("Hãy chọn thư mục làm việc trước khi chia sẻ phiên.");
+    const { session, markdown } = await exportCliHistory(wanted);
+    const dir = path.join(workDir, CLI_SHARE_DIR);
+    await fs.promises.mkdir(dir, { recursive: true });
+    const stem = (session.title || "phien").replace(/[@\s,]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 50) || "phien";
+    const file = path.join(dir, safeFileName(`${session.kind}-${stem}-${session.id.slice(0, 8)}.md`));
+    await fs.promises.writeFile(file, markdown, "utf8");
+    const client = cliClientLabel(cliHistoryProvider(session.kind));
+    // Bỏ @ trong tên phiên: tên phiên do app tạo hay chứa @Tên, không được để nó gọi agent.
+    const title = (session.title || session.id).replace(/@/g, "");
+    const where = `${session.cwd}${session.branch ? `, nhánh ${session.branch}` : ""}`;
+    const text = [
+      `Chia sẻ phiên ${client} "${title}" (thư mục ${where}).`,
+      "Toàn bộ nội dung phiên nằm trong file đính kèm, dùng làm ngữ cảnh chung cho cuộc trò chuyện này. Đoạn trích có thể đã bị cắt, hãy mở file để đọc đủ khi cần.",
+    ].join("\n");
+    await this.sendHuman(peerKey, text, file);
+  }
+
+  recentCliHistory(ref: CliHistoryRef): Promise<CliHistoryRecent> {
+    return recentCliHistory(cleanCliRef(ref));
+  }
+
+  /**
+   * Nhắn tiếp một phiên CLI có sẵn, chạy riêng: không đăng vào chat, không gửi máy kia.
+   * CLI của phiên chạy với cờ nối lại (--resume) trong thư mục của phiên, prompt là nguyên văn `text`,
+   * nên mở phiên trong client thấy đúng câu đó nối sau các tin cũ. Chữ trả về qua onCliRun.
+   * Đây là chủ máy tự gõ: không áp quyền máy khác, nhưng lệnh rủi ro mức 3–4 của Claude vẫn qua cổng duyệt.
+   */
+  async runCliHistory(runId: string, ref: CliHistoryRef, text: string): Promise<void> {
+    const id = String(runId ?? "").trim();
+    if (!/^[A-Za-z0-9-]{8,80}$/.test(id)) throw new Error("Mã lượt không hợp lệ.");
+    if (this.cliRuns.has(id)) throw new Error("Lượt này đang chạy.");
+    const wanted = cleanCliRef(ref);
+    const body = String(text ?? "").trim().slice(0, LINE_CAP);
+    if (!body) throw new Error("Nhập nội dung để nhắn tiếp phiên.");
+    const session = await locateCliHistory(wanted);
+    if (!fs.existsSync(session.cwd)) throw new Error(`Không còn thư mục ${session.cwd} của phiên này.`);
+    const provider = cliHistoryProvider(session.kind);
+    const runKey = `cli-run:${id}`;
+    const controller = new AbortController();
+    this.cliRuns.set(id, controller);
+    const gateRun = this.openGate(runKey, runKey, this.epochs.get(runKey) ?? 0, true, controller.signal);
+    this.push();
+    let acc = "";
+    let timer: NodeJS.Timeout | null = null;
+    const flush = () => {
+      timer = null;
+      this.onCliRun({ runId: id, text: acc, done: false });
+    };
+    try {
+      const result = await this.agents.reply({
+        peerId: runKey,
+        selfName: this.store.settings.name,
+        peerName: this.store.settings.name,
+        history: [],
+        signal: controller.signal,
+        provider,
+        cwd: session.cwd,
+        workDir: session.cwd,
+        confine: this.store.settings.confineWorkDir,
+        access: null,
+        granted: this.store.settings.access,
+        resume: true,
+        sessionId: session.id,
+        rawPrompt: body,
+        gate:
+          provider === "claude-cli"
+            ? {
+                url: `http://127.0.0.1:${this.port}/agent-gate`,
+                token: gateRun.token,
+                nonce: gateRun.nonce,
+                askAll: false,
+                hooked: () => gateRun.hooked,
+                live: (on) => {
+                  gateRun.live = on;
+                },
+              }
+            : undefined,
+        onDelta: (chunk) => {
+          acc += chunk;
+          if (!timer) timer = setTimeout(flush, 80);
+        },
+      });
+      if (timer) clearTimeout(timer);
+      this.onCliRun({ runId: id, text: result.text || acc, done: true });
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      const stopped = controller.signal.aborted;
+      const message = stopped ? "Đã dừng." : this.recordError(`nhắn tiếp phiên ${cliClientLabel(provider)}`, err, "CLI lỗi");
+      this.onCliRun({ runId: id, text: acc, done: true, error: message });
+    } finally {
+      this.cliRuns.delete(id);
+      this.closeGate(gateRun);
+      this.push();
+    }
+  }
+
+  stopCliHistory(runId: string): void {
+    const id = String(runId ?? "");
+    const controller = this.cliRuns.get(id);
+    if (!controller) return;
+    controller.abort();
+    void this.agents.drop(`cli-run:${id}`);
+  }
+
+  async openCliTerminal(ref: CliHistoryRef): Promise<void> {
+    const wanted = cleanCliRef(ref);
+    const session = await locateCliHistory(wanted);
+    openTerminal(session.cwd, cliResumeCommand(session.kind, session.id, this.store.settings));
   }
 
   /** Danh sách gói sticker (dựng sẵn + thư mục ảnh). */
